@@ -3,6 +3,8 @@ import {
   TRAVEL_MODES,
   TRIP_PALETTE,
   MONUMENT_OPTIONS,
+  LINE_STYLE_MODES,
+  LINE_STYLE_OVERRIDES,
   LIMITS,
   STORAGE_KEY,
 } from '../core/constants.js';
@@ -57,7 +59,7 @@ export function mountStudio(root) {
       // Ignore corrupt localStorage
     }
   }
-  if (!plan) plan = clonePreset('europe-japan');
+  if (!plan) plan = validatePlan(clonePreset('europe-japan'));
 
   let activeTab = 'trips';
   let expandedTripId = plan.trips[0]?.id || null;
@@ -165,7 +167,7 @@ export function mountStudio(root) {
   });
   presetSelect.value = 'europe-japan';
   presetSelect.addEventListener('change', () => {
-    plan = clonePreset(presetSelect.value);
+    plan = validatePlan(clonePreset(presetSelect.value));
     expandedTripId = plan.trips[0]?.id || null;
     persistPlan();
     engine?.setPlan(plan, { resetTime: true });
@@ -600,6 +602,24 @@ export function mountStudio(root) {
         ]);
         body.appendChild(tripActions);
 
+        const tripLineSel = el('select', {
+          className: 'select',
+          'aria-label': `Line style for ${trip.name}`,
+          onChange: (ev) => {
+            trip.lineStyle = ev.target.value;
+            commitPlan({ rerender: false });
+          },
+        });
+        LINE_STYLE_OVERRIDES.forEach((opt) => {
+          tripLineSel.appendChild(el('option', { value: opt.id, text: opt.label, selected: opt.id === (trip.lineStyle || '') }));
+        });
+        body.appendChild(
+          el('div', { className: 'stop-sub' }, [
+            el('span', { text: 'Line style', style: { fontSize: '12px', color: '#94a3b8', whiteSpace: 'nowrap' } }),
+            tripLineSel,
+          ])
+        );
+
         // Stops list with travel mode connectors
         const stopsEl = el('div', { className: 'stops-list' });
         trip.stops.forEach((stop, si) => {
@@ -968,6 +988,70 @@ export function mountStudio(root) {
         }),
       ])
     );
+
+    // Line Styles & Cinematic Effects section
+    const lineStyleSel = el('select', {
+      id: 'select-line-style',
+      className: 'select',
+      'aria-label': 'Global route line style',
+      onChange: (ev) => {
+        plan.lineStyleMode = ev.target.value;
+        commitPlan({ rerender: false });
+      },
+    });
+    LINE_STYLE_MODES.forEach((opt) => {
+      lineStyleSel.appendChild(
+        el('option', { value: opt.id, text: opt.label, selected: opt.id === (plan.lineStyleMode || 'by_mode') })
+      );
+    });
+    addField('Route Line Style', lineStyleSel);
+
+    const thickVal = el('span', { className: 'field-value', text: `${(plan.lineThickness ?? 1.0).toFixed(2)}×` });
+    const thickSlider = el('input', {
+      id: 'slider-line-thickness',
+      type: 'range',
+      className: 'range-input',
+      min: '0.50',
+      max: '2.20',
+      step: '0.05',
+      value: String(plan.lineThickness ?? 1.0),
+      onInput: (ev) => {
+        plan.lineThickness = Number(ev.target.value);
+        thickVal.textContent = `${plan.lineThickness.toFixed(2)}×`;
+      },
+      onChange: () => commitPlan({ resetTime: false, rerender: false }),
+    });
+    frag.appendChild(
+      el('div', { className: 'field-group' }, [
+        el('label', { className: 'field-label' }, [el('span', { text: 'Route Line Thickness' }), thickVal]),
+        thickSlider,
+      ])
+    );
+
+    const addToggle = (id, label, key) => {
+      frag.appendChild(
+        el('label', { className: 'toggle-row' }, [
+          el('span', { text: label }),
+          el('input', {
+            id,
+            type: 'checkbox',
+            checked: plan[key] !== false,
+            onChange: (ev) => {
+              plan[key] = ev.target.checked;
+              commitPlan({ rerender: false });
+            },
+          }),
+        ])
+      );
+    };
+
+    addToggle('toggle-comet-tail', 'Comet Tail & Faded Past Trips', 'cometTail');
+    addToggle('toggle-fan-out', 'Fan Out Repeated Corridors', 'fanOutCorridors');
+    addToggle('toggle-shockwaves', 'Arrival Shockwaves & Landmark Bounce', 'arrivalShockwaves');
+    addToggle('toggle-breadcrumb', 'From → To Pill & Leg Counter', 'showRouteBreadcrumb');
+    addToggle('toggle-mode-legend', 'Outro Line-Style Legend', 'showModeLegend');
+    addToggle('toggle-replay-wave', 'Outro Sequential Replay Wave', 'outroReplayWave');
+    addToggle('toggle-ambient-mood', 'Golden-Hour & Night Atmosphere', 'ambientMood');
 
     frag.appendChild(
       el('div', {

@@ -1,8 +1,8 @@
 export const STAGE_W = 1080;
 export const STAGE_H = 1920;
 export const GLOBE_R = 50.0;
-export const TUBE_R_GROUND = 0.056;
-export const TUBE_R_FLIGHT = 0.068;
+export const TUBE_R_GROUND = 0.026;
+export const TUBE_R_FLIGHT = 0.032;
 
 export const MONTHS_SHORT = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 export const MONTHS_FULL = [
@@ -16,6 +16,36 @@ export const MODE_LABELS = {
   bus: 'BUS',
   train: 'TRAIN',
   flight: 'FLIGHT',
+};
+export const MODE_STYLE_ID = {
+  car: 0,
+  flight: 1,
+  train: 2,
+  bus: 3,
+};
+
+export const LINE_STYLE_MODES = [
+  { id: 'by_mode', label: 'By Travel Mode (Recommended)' },
+  { id: 'by_trip', label: 'Vary by Trip' },
+  { id: 'solid',   label: 'All Solid Lines' },
+  { id: 'dashed',  label: 'All Dashed Lines' },
+  { id: 'dotted',  label: 'All Marching Dots' },
+  { id: 'rail',    label: 'All Rail-Tick Tracks' },
+];
+
+export const LINE_STYLE_OVERRIDES = [
+  { id: '',       label: 'Global Style' },
+  { id: 'solid',  label: 'Solid Line' },
+  { id: 'dashed', label: 'Long Dashes' },
+  { id: 'dotted', label: 'Marching Dots' },
+  { id: 'rail',   label: 'Rail-Tick Track' },
+];
+
+export const LINE_STYLE_TO_ID = {
+  solid: 0,
+  dotted: 1,
+  rail: 2,
+  dashed: 3,
 };
 
 export const TRIP_PALETTE = [

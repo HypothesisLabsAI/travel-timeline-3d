@@ -8,6 +8,8 @@ import {
   MONTHS_SHORT,
   MONTHS_FULL,
   MODE_LABELS,
+  MODE_STYLE_ID,
+  LINE_STYLE_TO_ID,
   MONUMENT_NAMES,
 } from '../core/constants.js';
 import {
@@ -66,6 +68,121 @@ function disposeGroup(group) {
   group.clear();
 }
 
+function resolveLineStyleId(plan, trip, tripIdx, mode) {
+  if (trip.lineStyle && trip.lineStyle in LINE_STYLE_TO_ID) {
+    return LINE_STYLE_TO_ID[trip.lineStyle];
+  }
+  const globalMode = plan.lineStyleMode || 'by_mode';
+  if (globalMode === 'solid') return 0;
+  if (globalMode === 'dotted') return 1;
+  if (globalMode === 'rail') return 2;
+  if (globalMode === 'dashed') return 3;
+  if (globalMode === 'by_trip') return [0, 3, 2, 1][tripIdx % 4];
+  return MODE_STYLE_ID[mode] ?? 0;
+}
+
+function createRouteShaderMaterial(hexColor, styleId, curveLen) {
+  const repeats = Math.max(4.0, Math.min(260.0, curveLen * (styleId === 1 ? 5.2 : styleId === 2 ? 7.5 : 4.2)));
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(hexColor) },
+      uProgress: { value: 0.0 },
+      uStyle: { value: styleId },
+      uRepeats: { value: repeats },
+      uTime: { value: 0.0 },
+      uOpacity: { value: 1.0 },
+      uComet: { value: 1.0 },
+      uPulse: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uProgress;
+      uniform float uStyle;
+      uniform float uRepeats;
+      uniform float uTime;
+      uniform float uOpacity;
+      uniform float uComet;
+      uniform float uPulse;
+      varying vec2 vUv;
+
+      void main() {
+        if (vUv.x > uProgress || uProgress <= 0.001) discard;
+
+        float distFromHead = max(0.0, uProgress - vUv.x);
+        float comet = exp(-distFromHead / 0.095) * uComet;
+        float tailMask = 1.0;
+
+        if (uStyle > 0.5 && uStyle < 1.5) {
+          float phase = fract(vUv.x * uRepeats - uTime * 1.15);
+          float dotMask = smoothstep(0.06, 0.20, phase) * (1.0 - smoothstep(0.56, 0.72, phase));
+          tailMask = max(dotMask, smoothstep(0.035, 0.0, distFromHead) * uComet);
+        } else if (uStyle > 1.5 && uStyle < 2.5) {
+          float phase = fract(vUv.x * uRepeats);
+          float tick = smoothstep(0.04, 0.14, phase) * (1.0 - smoothstep(0.46, 0.58, phase));
+          tailMask = max(tick, 0.26);
+        } else if (uStyle > 2.5) {
+          float phase = fract(vUv.x * uRepeats);
+          float dash = smoothstep(0.02, 0.08, phase) * (1.0 - smoothstep(0.66, 0.74, phase));
+          tailMask = max(dash, smoothstep(0.03, 0.0, distFromHead) * uComet);
+        }
+
+        float alpha = tailMask * uOpacity;
+        if (alpha < 0.03) discard;
+
+        float whiteMix = clamp(0.40 + comet * 0.62 + uPulse * 0.45, 0.0, 1.0);
+        vec3 col = mix(uColor, vec3(1.0), whiteMix);
+        col *= (1.05 + comet * 0.55 + uPulse * 0.65);
+
+        gl_FragColor = vec4(col, clamp(alpha + uPulse * 0.35 + comet * 0.28, 0.0, 1.0));
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+  });
+}
+
+function createGlowHaloMaterial(hexColor) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(hexColor) },
+      uProgress: { value: 0.0 },
+      uOpacity: { value: 0.2 },
+      uPulse: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uProgress;
+      uniform float uOpacity;
+      uniform float uPulse;
+      varying vec2 vUv;
+      void main() {
+        if (vUv.x > uProgress || uProgress <= 0.001) discard;
+        float distFromHead = max(0.0, uProgress - vUv.x);
+        float tip = exp(-distFromHead / 0.12) * 0.22;
+        float a = clamp(uOpacity + tip + uPulse * 0.34, 0.0, 0.65);
+        gl_FragColor = vec4(uColor * (1.1 + uPulse * 0.6), a);
+      }
+    `,
+    blending: THREE.AdditiveBlending,
+    transparent: true,
+    depthWrite: false,
+  });
+}
+
 export class GlobeReelEngine {
   constructor(hudCanvas, { onTimeUpdate, onStateChange } = {}) {
     this.hudCanvas = hudCanvas;
@@ -94,12 +211,16 @@ export class GlobeReelEngine {
     this.plan = null;
     this.stats = { totalKm: 0, totalLegs: 0, totalPlaces: 0, totalTrips: 0, totalCountries: 1, totalModes: 0 };
     this.legs = [];
+    this.tripOrder = [];
+    this.tripById = new Map();
     this.camSamples = [];
     this.nodeMap = new Map();
     this.monumentMap = new Map();
     this.visitedTimes = new Map();
+    this.arrivalEvents = new Map();
     this.monthColors = new Map();
     this.pulseRings = [];
+    this.shockwaves = [];
     this.homeStop = { lat: 51.5072, lon: -0.1276, label: 'London', country: 'GB' };
 
     this.scene = new THREE.Scene();
@@ -116,7 +237,7 @@ export class GlobeReelEngine {
     this.renderer.setSize(STAGE_W, STAGE_H, false);
     this.renderer.setPixelRatio(1);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 1.2;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     // Lighting
@@ -125,13 +246,14 @@ export class GlobeReelEngine {
     this.scene.add(sunLight);
     this.scene.add(new THREE.AmbientLight('#8fb8e6', 0.94));
     this.scene.add(new THREE.HemisphereLight('#e0f2fe', '#0b182e', 0.72));
-    const rimLight = new THREE.DirectionalLight('#38bdf8', 0.55);
+    const rimLight = new THREE.DirectionalLight('#38bdf8', 0.58);
     rimLight.position.set(-140, 80, -140);
     this.scene.add(rimLight);
 
     // Persistent space & atmosphere layers
     this.scene.add(createStars());
-    this.scene.add(createAtmosphere(GLOBE_R));
+    this.atmoMesh = createAtmosphere(GLOBE_R);
+    this.scene.add(this.atmoMesh);
     this.cloudMesh = createClouds(GLOBE_R);
     this.scene.add(this.cloudMesh);
 
@@ -219,6 +341,7 @@ export class GlobeReelEngine {
         uNight: { value: nightTex },
         uSun: { value: this.sunDir.clone() },
         uNightMix: { value: 0.0 },
+        uGolden: { value: 0.0 },
       },
       vertexShader: `
         varying vec2 vUv; varying vec3 vNormalW;
@@ -231,7 +354,7 @@ export class GlobeReelEngine {
       fragmentShader: `
         uniform sampler2D uDay, uNight;
         uniform vec3 uSun;
-        uniform float uNightMix;
+        uniform float uNightMix, uGolden;
         varying vec2 vUv; varying vec3 vNormalW;
         void main() {
           vec3 day = texture2D(uDay, vUv).rgb;
@@ -239,14 +362,15 @@ export class GlobeReelEngine {
           float ndl = max(0.0, dot(vNormalW, normalize(uSun)));
           vec3 graded = pow(max(day, vec3(0.0)), vec3(1.10));
           vec3 litDay = graded * (0.68 + 0.84 * ndl);
+          vec3 goldenTint = litDay * vec3(1.18, 1.02, 0.82) + vec3(0.04, 0.02, 0.0) * ndl;
+          vec3 dayOrGold = mix(litDay, goldenTint, uGolden);
           vec3 litNight = graded * 0.14 + night * 1.9;
-          gl_FragColor = vec4(mix(litDay, litNight, uNightMix), 1.0);
+          gl_FragColor = vec4(mix(dayOrGold, litNight, uNightMix), 1.0);
         }
       `,
     });
     this.scene.add(new THREE.Mesh(sGeo, this.earthMat));
 
-    // Country borders
     if (Array.isArray(bordersRes)) {
       const bMat = new THREE.LineBasicMaterial({ color: '#dbeafe', transparent: true, opacity: 0.26 });
       for (const seg of bordersRes) {
@@ -266,18 +390,20 @@ export class GlobeReelEngine {
     this.stats = computePlanStats(plan);
     this.duration = plan.durationSec;
     this.introDur = Math.min(2.2, Math.max(1.2, this.duration * 0.095));
-    this.outroDur = Math.min(3.2, Math.max(2.0, this.duration * 0.125));
+    this.outroDur = Math.min(3.4, Math.max(2.2, this.duration * 0.13));
 
-    // Clear previous trip geometry
     disposeGroup(this.dynamicGroup);
     this.legs = [];
+    this.tripOrder = [];
+    this.tripById.clear();
     this.nodeMap.clear();
     this.monumentMap.clear();
     this.visitedTimes.clear();
+    this.arrivalEvents.clear();
     this.monthColors.clear();
     this.pulseRings = [];
+    this.shockwaves = [];
 
-    // Sort active trips chronologically by month for the animation playback
     const activeTrips = [...plan.trips]
       .filter((t) => t.stops.length >= 2)
       .sort((a, b) => a.monthIdx - b.monthIdx);
@@ -288,28 +414,28 @@ export class GlobeReelEngine {
       this.homeStop = plan.trips[0].stops[0];
     }
 
-    // Update sun direction softly toward average trip longitude so routes are well-lit
     const allUnits = [];
-    for (const tr of activeTrips) {
+    activeTrips.forEach((tr) => {
       this.monthColors.set(tr.monthIdx, tr.color);
+      this.tripOrder.push(tr.id);
+      this.tripById.set(tr.id, tr);
       for (const s of tr.stops) {
         allUnits.push(llToUnit(s.lon, s.lat));
       }
-    }
+    });
+
     const centroidUnit = allUnits.length
       ? allUnits.reduce((acc, u) => acc.add(u), new THREE.Vector3()).normalize()
       : llToUnit(this.homeStop.lon, this.homeStop.lat);
 
-    // Move sun direction gently toward centroid so user's region stays brightly illuminated
     if (this.earthMat) {
       this.sunDir.copy(centroidUnit.clone().add(new THREE.Vector3(0.25, 0.45, 0.25)).normalize());
       this.earthMat.uniforms.uSun.value.copy(this.sunDir);
     }
 
-    // Compute trip time windows across [introDur, duration - outroDur]
     const playWindow = Math.max(4, this.duration - this.introDur - this.outroDur);
     const flatMeta = [];
-    for (const trip of activeTrips) {
+    activeTrips.forEach((trip, tripIdx) => {
       for (let i = 1; i < trip.stops.length; i++) {
         const from = trip.stops[i - 1];
         const to = trip.stops[i];
@@ -318,28 +444,50 @@ export class GlobeReelEngine {
           typeof to.distanceKm === 'number' && to.distanceKm > 0
             ? to.distanceKm
             : straight * (to.mode === 'flight' ? 1 : 1.18);
-        flatMeta.push({ trip, from, to, distKm, mode: to.mode, weight: legWeight(distKm) });
+        flatMeta.push({ trip, tripIdx, from, to, distKm, mode: to.mode, weight: legWeight(distKm) });
       }
-    }
+    });
 
     const totalWeight = flatMeta.reduce((acc, m) => acc + m.weight, 0) || 1;
+    const thickness = Math.max(0.5, Math.min(2.2, Number(plan.lineThickness) || 1.0));
+    const fanOut = plan.fanOutCorridors !== false;
+    const groundR = TUBE_R_GROUND * thickness;
+    const flightR = TUBE_R_FLIGHT * thickness;
+    this.activeGroundR = groundR;
+
     let curT = this.introDur;
     let cumKm = 0;
+    const pairCounter = new Map();
 
     const placeKey = (s) => `${s.label.toLowerCase()}|${s.lat.toFixed(2)}|${s.lon.toFixed(2)}`;
     const homeKey = placeKey(this.homeStop);
     this.visitedTimes.set(homeKey, 0);
 
-    // Build route tubes & legs
-    for (const m of flatMeta) {
+    flatMeta.forEach((m, legIdx) => {
       const dur = playWindow * (m.weight / totalWeight);
       const t0 = curT;
       const t1 = curT + dur;
       curT = t1;
 
+      const fromKey = placeKey(m.from);
+      const toKey = placeKey(m.to);
+      const pairKey = [fromKey, toKey].sort().join('<->');
+      const occ = pairCounter.get(pairKey) || 0;
+      pairCounter.set(pairKey, occ + 1);
+      const laneIdx = fanOut ? (occ === 0 ? 0 : occ % 2 === 1 ? Math.ceil(occ / 2) : -occ / 2) : 0;
+
       const uA = llToUnit(m.from.lon, m.from.lat);
       const uB = llToUnit(m.to.lon, m.to.lat);
       const isFlight = m.mode === 'flight';
+
+      // Stable perpendicular direction across repeated pairs for metro-style corridor separation
+      const [sA, sB] = fromKey <= toKey ? [uA, uB] : [uB, uA];
+      const midN = sA.clone().add(sB).normalize();
+      const perp = new THREE.Vector3().crossVectors(midN, sB.clone().sub(sA));
+      if (perp.lengthSq() > 1e-8) perp.normalize();
+      else perp.set(1, 0, 0);
+      const laneAmp = isFlight ? laneIdx * 0.24 : laneIdx * 0.085;
+
       let samplePos;
       let sampleGround;
       let sampleTan;
@@ -349,10 +497,18 @@ export class GlobeReelEngine {
       if (isFlight) {
         const arcH = Math.max(0.85, Math.min(9.5, m.distKm * 0.002 + 0.72));
         samplePos = (f) => {
-          const u = slerpUnit(uA, uB, clamp01(f));
-          return u.multiplyScalar(GLOBE_R + 0.14 + arcH * Math.sin(Math.PI * clamp01(f)));
+          const cf = clamp01(f);
+          const u = slerpUnit(uA, uB, cf);
+          const p = u.multiplyScalar(GLOBE_R + 0.14 + arcH * Math.sin(Math.PI * cf));
+          if (laneAmp !== 0) p.addScaledVector(perp, laneAmp * Math.sin(Math.PI * cf));
+          return p;
         };
-        sampleGround = (f) => slerpUnit(uA, uB, clamp01(f)).multiplyScalar(GLOBE_R + 0.12);
+        sampleGround = (f) => {
+          const cf = clamp01(f);
+          const p = slerpUnit(uA, uB, cf).multiplyScalar(GLOBE_R + 0.12);
+          if (laneAmp !== 0) p.addScaledVector(perp, laneAmp * 0.65 * Math.sin(Math.PI * cf));
+          return p;
+        };
         sampleTan = (f) => {
           const eps = 0.015;
           return samplePos(Math.min(1, f + eps)).sub(samplePos(Math.max(0, f - eps))).normalize();
@@ -365,7 +521,13 @@ export class GlobeReelEngine {
         }
         curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
       } else if (Array.isArray(m.to.routePts) && m.to.routePts.length >= 2) {
-        const vecs = m.to.routePts.map((p) => llToVec(p[0], p[1], GLOBE_R + 0.16));
+        const raw = m.to.routePts;
+        const vecs = raw.map((p, idx) => {
+          const f = raw.length > 1 ? idx / (raw.length - 1) : 0;
+          const v = llToVec(p[0], p[1], GLOBE_R + 0.16);
+          if (laneAmp !== 0) v.addScaledVector(perp, laneAmp * Math.sin(Math.PI * f));
+          return v;
+        });
         curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
         samplePos = (f) => curve.getPointAt(clamp01(f));
         sampleGround = (f) => {
@@ -380,11 +542,12 @@ export class GlobeReelEngine {
           return d.lengthSq() > 1e-8 ? d.normalize() : curve.getTangentAt(clamp01(f)).normalize();
         };
       } else {
-        // Gentle geodesic curve fallback if no OSRM route is loaded yet
         const vecs = [];
         for (let i = 0; i <= 40; i++) {
           const f = i / 40;
-          vecs.push(slerpUnit(uA, uB, f).multiplyScalar(GLOBE_R + 0.16));
+          const v = slerpUnit(uA, uB, f).multiplyScalar(GLOBE_R + 0.16);
+          if (laneAmp !== 0) v.addScaledVector(perp, laneAmp * Math.sin(Math.PI * f));
+          vecs.push(v);
         }
         curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
         samplePos = (f) => curve.getPointAt(clamp01(f));
@@ -397,26 +560,16 @@ export class GlobeReelEngine {
 
       const length = curve.getLength();
       const segs = Math.max(96, Math.min(340, Math.round(length * 28)));
-      const tubeGeo = new THREE.TubeGeometry(curve, segs, isFlight ? TUBE_R_FLIGHT : TUBE_R_GROUND, 6, false);
-      const tubeMat = new THREE.MeshStandardMaterial({
-        color: '#ffffff',
-        emissive: m.trip.color,
-        emissiveIntensity: 1.05,
-        roughness: 0.18,
-      });
+      const styleId = resolveLineStyleId(plan, m.trip, m.tripIdx, m.mode);
+
+      const tubeGeo = new THREE.TubeGeometry(curve, segs, isFlight ? flightR : groundR, 6, false);
+      const tubeMat = createRouteShaderMaterial(m.trip.color, styleId, length);
       const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-      tubeMesh.geometry.setDrawRange(0, 0);
       this.dynamicGroup.add(tubeMesh);
 
-      const glowGeo = new THREE.TubeGeometry(curve, segs, (isFlight ? TUBE_R_FLIGHT : TUBE_R_GROUND) * 2.15, 6, false);
-      const glowMat = new THREE.MeshBasicMaterial({
-        color: m.trip.color,
-        transparent: true,
-        opacity: 0.24,
-        depthWrite: false,
-      });
+      const glowGeo = new THREE.TubeGeometry(curve, segs, (isFlight ? flightR : groundR) * 1.75, 6, false);
+      const glowMat = createGlowHaloMaterial(m.trip.color);
       const glowMesh = new THREE.Mesh(glowGeo, glowMat);
-      glowMesh.geometry.setDrawRange(0, 0);
       this.dynamicGroup.add(glowMesh);
 
       let shadowLine = null;
@@ -424,7 +577,7 @@ export class GlobeReelEngine {
         const sGeo = new THREE.BufferGeometry().setFromPoints(groundVecs);
         shadowLine = new THREE.Line(
           sGeo,
-          new THREE.LineBasicMaterial({ color: m.trip.color, transparent: true, opacity: 0.26 })
+          new THREE.LineBasicMaterial({ color: m.trip.color, transparent: true, opacity: 0.22 })
         );
         shadowLine.geometry.setDrawRange(0, 0);
         this.dynamicGroup.add(shadowLine);
@@ -434,39 +587,64 @@ export class GlobeReelEngine {
       const endKm = cumKm + m.distKm;
       cumKm = endKm;
 
-      const toKey = placeKey(m.to);
       if (!this.visitedTimes.has(toKey)) {
         this.visitedTimes.set(toKey, t1 - 0.04);
       }
+      if (!this.arrivalEvents.has(toKey)) this.arrivalEvents.set(toKey, []);
+      this.arrivalEvents.get(toKey).push(t1 - 0.08);
+
+      // Arrival shockwave ring
+      const sm = new THREE.MeshBasicMaterial({
+        color: m.trip.color,
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const sRing = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.365, 32), sm);
+      sRing.rotation.x = -Math.PI / 2;
+      const sHolder = new THREE.Group();
+      sHolder.add(sRing);
+      placeUprightOnGlobe(sHolder, m.to.lon, m.to.lat, GLOBE_R + 0.18);
+      sHolder.visible = false;
+      this.dynamicGroup.add(sHolder);
+      this.shockwaves.push({ holder: sHolder, mat: sm, tFire: t1 - 0.1 });
+
+      // Subtle warm golden-hour trigger for coastal / island / tropical stops
+      const coastalHint = /(beach|coast|island|bay|goa|kochi|varkala|rameswaram|phu|jaipur|santorini|bali|maui|miami|hawaii)/i;
+      const isGoldenMood = !isFlight && (coastalHint.test(m.to.label) || coastalHint.test(m.from.label));
 
       this.legs.push({
         trip: m.trip,
+        tripId: m.trip.id,
         from: m.from,
         to: m.to,
-        fromKey: placeKey(m.from),
+        fromKey,
         toKey,
+        legNum: legIdx + 1,
         mode: m.mode,
         color: m.trip.color,
         distanceKm: m.distKm,
         isNightReturn: isFlight && m.distKm > 3200,
+        isGoldenMood,
         samplePos,
         sampleGround,
         sampleTan,
         length,
         tubeMesh,
+        tubeMat,
         glowMesh,
+        glowMat,
         shadowLine,
-        totalIndices: tubeGeo.index ? tubeGeo.index.count : tubeGeo.attributes.position.count,
-        totalGlowIndices: glowGeo.index ? glowGeo.index.count : glowGeo.attributes.position.count,
         totalShadowVerts: shadowLine ? shadowLine.geometry.attributes.position.count : 0,
         t0,
         t1,
         startKm,
         endKm,
       });
-    }
+    });
 
-    // Build stop discs & miniature landmarks
     const seenStops = new Map();
     for (const trip of activeTrips) {
       for (const s of trip.stops) {
@@ -495,7 +673,6 @@ export class GlobeReelEngine {
       }
     }
 
-    // Home pulsing beacon rings
     const homeColor = activeTrips[0]?.color || '#FFB830';
     for (let i = 0; i < 3; i++) {
       const rm = new THREE.MeshBasicMaterial({
@@ -514,7 +691,6 @@ export class GlobeReelEngine {
       this.pulseRings.push({ holder, mat: rm });
     }
 
-    // Build camera timeline using global centroid & max angular spread
     this._buildCameraTimeline(centroidUnit, allUnits);
 
     if (resetTime) {
@@ -531,7 +707,6 @@ export class GlobeReelEngine {
     const nSteps = Math.max(2, Math.round(this.duration / step) + 1);
     const raw = [];
 
-    // Compute angular radius so outro globe always frames ALL trips nicely
     let maxAngle = 0.15;
     for (const u of allUnits) {
       maxAngle = Math.max(maxAngle, Math.acos(Math.max(-1, Math.min(1, centroidUnit.dot(u)))));
@@ -622,7 +797,6 @@ export class GlobeReelEngine {
       }
     }
 
-    // Gaussian smoothing for silky cinema camera movement
     this.camSamples = raw.map((_, i) => {
       let wS = 0;
       let tx = 0;
@@ -681,6 +855,7 @@ export class GlobeReelEngine {
     const up = pos.clone().normalize();
     const fwd = activeLeg.sampleTan(activeFrac);
     const userScale = this.plan?.vehicleScale || 1.05;
+    const gOffset = (this.activeGroundR || TUBE_R_GROUND) + 0.008;
 
     if (activeLeg.mode === 'flight') {
       this.bigPlane.visible = true;
@@ -697,10 +872,10 @@ export class GlobeReelEngine {
       this.planeShadow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), gp.clone().normalize());
       this.planeShadow.scale.setScalar(sc * (0.68 + Math.sin(activeFrac * Math.PI) * 0.45));
     } else {
-      const topPos = pos.clone().addScaledVector(up, TUBE_R_GROUND + 0.008);
+      const topPos = pos.clone().addScaledVector(up, gOffset);
       const s = (0.45 + 0.55 * env) * userScale;
       this.groundGlow.visible = true;
-      this.groundGlow.position.copy(pos.clone().addScaledVector(up, TUBE_R_GROUND + 0.003));
+      this.groundGlow.position.copy(pos.clone().addScaledVector(up, Math.max(0.003, gOffset - 0.005)));
       this.groundGlow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), up);
       this.groundGlow.scale.setScalar(s * 1.15);
 
@@ -797,6 +972,75 @@ export class GlobeReelEngine {
     ctx.restore();
   }
 
+  _drawLegendChip(cx, cy, alpha) {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const cw = 680;
+    const ch = 40;
+    const x = cx - cw / 2;
+    const y = cy - ch / 2;
+    ctx.fillStyle = 'rgba(6, 12, 24, 0.80)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.roundRect(x, y, cw, ch, 20);
+    ctx.fill();
+    ctx.stroke();
+
+    const styleForMode = (m) => {
+      const id = resolveLineStyleId(this.plan, { lineStyle: '' }, 0, m);
+      return ['solid', 'dot', 'tick', 'dash'][id] || 'solid';
+    };
+    const items = [
+      { label: 'CAR', style: styleForMode('car'), color: '#E2E8F0' },
+      { label: 'BUS', style: styleForMode('bus'), color: '#5EF27C' },
+      { label: 'TRAIN', style: styleForMode('train'), color: '#FFB830' },
+      { label: 'FLIGHT', style: styleForMode('flight'), color: '#FF45A8' },
+    ];
+    ctx.font = '700 15px "Inter", system-ui, sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    const colW = cw / items.length;
+    items.forEach((it, idx) => {
+      const ix = x + idx * colW + 26;
+      ctx.strokeStyle = it.color;
+      ctx.fillStyle = it.color;
+      ctx.lineWidth = 3.2;
+      ctx.lineCap = 'round';
+      if (it.style === 'solid') {
+        ctx.beginPath();
+        ctx.moveTo(ix, cy);
+        ctx.lineTo(ix + 38, cy);
+        ctx.stroke();
+      } else if (it.style === 'dash') {
+        ctx.setLineDash([10, 6]);
+        ctx.beginPath();
+        ctx.moveTo(ix, cy);
+        ctx.lineTo(ix + 38, cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (it.style === 'tick') {
+        ctx.globalAlpha = alpha * 0.4;
+        ctx.beginPath();
+        ctx.moveTo(ix, cy);
+        ctx.lineTo(ix + 38, cy);
+        ctx.stroke();
+        ctx.globalAlpha = alpha;
+        for (let k = 0; k < 4; k++) ctx.fillRect(ix + 2 + k * 10, cy - 3.5, 4, 7);
+      } else {
+        for (let k = 0; k < 4; k++) {
+          ctx.beginPath();
+          ctx.arc(ix + 4 + k * 10, cy, 3.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.fillStyle = '#E2E8F0';
+      ctx.fillText(it.label, ix + 48, cy + 1);
+    });
+    ctx.restore();
+  }
+
   _project(vec3) {
     const p = vec3.clone().project(this.camera);
     if (p.z < -1 || p.z > 1) return null;
@@ -805,12 +1049,11 @@ export class GlobeReelEngine {
     return [(p.x * 0.5 + 0.5) * STAGE_W, (-p.y * 0.5 + 0.5) * STAGE_H];
   }
 
-  _drawHUD(t, activeLeg, currentKm, activeFrac, nightBlend) {
+  _drawHUD(t, activeLeg, currentKm, activeFrac, nightBlend, outroPulseIdx) {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, STAGE_W, STAGE_H);
     ctx.drawImage(this.glCanvas, 0, 0, STAGE_W, STAGE_H);
 
-    // Cinema top & bottom scrims
     const tg = ctx.createLinearGradient(0, 0, 0, 460);
     tg.addColorStop(0, 'rgba(2,5,12,0.95)');
     tg.addColorStop(0.55, 'rgba(2,5,12,0.52)');
@@ -818,19 +1061,18 @@ export class GlobeReelEngine {
     ctx.fillStyle = tg;
     ctx.fillRect(0, 0, STAGE_W, 460);
 
-    const bg = ctx.createLinearGradient(0, STAGE_H - 520, 0, STAGE_H);
+    const bg = ctx.createLinearGradient(0, STAGE_H - 540, 0, STAGE_H);
     bg.addColorStop(0, 'rgba(2,5,12,0)');
     bg.addColorStop(0.42, 'rgba(2,5,12,0.62)');
     bg.addColorStop(1, 'rgba(2,5,12,0.96)');
     ctx.fillStyle = bg;
-    ctx.fillRect(0, STAGE_H - 520, STAGE_W, 520);
+    ctx.fillRect(0, STAGE_H - 540, STAGE_W, 540);
 
     const outroStartT = this.duration - this.outroDur;
     const isOutro = t >= outroStartT;
     const outroBlend = easeInOutSine(clamp01((t - outroStartT) / 0.75));
     const fontFamily = '"Inter", system-ui, -apple-system, sans-serif';
 
-    // City badges with country code
     const candidateKeys = isOutro
       ? [...this.seenStops.keys()].slice(0, 12)
       : activeLeg
@@ -845,7 +1087,7 @@ export class GlobeReelEngine {
       const sp = this._project(llToVec(s.lon, s.lat, GLOBE_R + (s.monument && this.plan.showMonuments ? 0.85 : 0.36)));
       if (!sp) continue;
       const [sx, sy] = sp;
-      if (sx < 50 || sx > STAGE_W - 50 || sy < 350 || sy > 1430) continue;
+      if (sx < 50 || sx > STAGE_W - 50 || sy < 350 || sy > 1420) continue;
 
       ctx.save();
       ctx.font = `700 22px ${fontFamily}`;
@@ -872,7 +1114,6 @@ export class GlobeReelEngine {
       ctx.fill();
       ctx.stroke();
 
-      // Compact country code pill (reliable across all OSes/fonts)
       ctx.fillStyle = !isOutro && activeLeg && key === activeLeg.toKey ? activeLeg.color : 'rgba(56,189,248,0.24)';
       ctx.beginPath();
       ctx.roundRect(px + 8, py + 8, 30, 24, 5);
@@ -888,8 +1129,8 @@ export class GlobeReelEngine {
       ctx.textAlign = 'left';
       ctx.fillText(s.label, px + badgeW + 12, py + ph / 2 + 1);
 
-      if (!isOutro && activeLeg && key === activeLeg.toKey && activeFrac > 0.68) {
-        ctx.globalAlpha = easeOutCubic(clamp01((activeFrac - 0.68) / 0.16));
+      if (!isOutro && activeLeg && key === activeLeg.toKey && activeFrac > 0.64) {
+        ctx.globalAlpha = easeOutCubic(clamp01((activeFrac - 0.64) / 0.16));
         ctx.font = `800 22px ${fontFamily}`;
         ctx.fillStyle = activeLeg.color;
         ctx.textAlign = 'center';
@@ -925,11 +1166,13 @@ export class GlobeReelEngine {
       ctx.restore();
     }
 
-    // Active centered hero header + odometer
+    // Active centered hero header + optional From → To breadcrumb pill
     if (t >= this.introDur - 0.2 && outroBlend < 0.99 && activeLeg) {
       const hudA = easeOutCubic(clamp01((t - (this.introDur - 0.2)) / 0.35)) * (1 - outroBlend);
       const monthLabel = `${MONTHS_FULL[activeLeg.trip.monthIdx]} ${this.plan.year}`;
       const monName = this.plan.showMonuments && activeLeg.to.monument ? MONUMENT_NAMES[activeLeg.to.monument] : null;
+      const showCrumb = this.plan.showRouteBreadcrumb !== false;
+
       ctx.save();
       ctx.globalAlpha = hudA;
       ctx.textAlign = 'center';
@@ -945,33 +1188,40 @@ export class GlobeReelEngine {
       ctx.fillText(monthLabel, STAGE_W / 2, 210);
 
       ctx.shadowBlur = 0;
-      const pillTxt = `${activeLeg.to.label}  •  ${MODE_LABELS[activeLeg.mode]}${monName ? '  •  ' + monName : ''}`;
-      ctx.font = `700 22px ${fontFamily}`;
+      const pillTxt = showCrumb
+        ? `${activeLeg.from.label} → ${activeLeg.to.label}  •  ${MODE_LABELS[activeLeg.mode]}  •  ${activeLeg.legNum}/${this.legs.length}`
+        : `${activeLeg.to.label}  •  ${MODE_LABELS[activeLeg.mode]}${monName ? '  •  ' + monName : ''}`;
+      ctx.font = showCrumb ? `700 21px ${fontFamily}` : `700 22px ${fontFamily}`;
       const ptw = ctx.measureText(pillTxt).width;
-      const pillW = Math.min(STAGE_W - 88, ptw + 68);
+      const pillW = Math.min(STAGE_W - 60, ptw + 66);
       const pillH = 44;
       const pillX = (STAGE_W - pillW) / 2;
       const pillY = 236;
-      ctx.fillStyle = 'rgba(7, 14, 26, 0.86)';
+      ctx.fillStyle = 'rgba(7, 14, 26, 0.88)';
       ctx.strokeStyle = activeLeg.color;
       ctx.lineWidth = 2.0;
       ctx.beginPath();
       ctx.roundRect(pillX, pillY, pillW, pillH, 22);
       ctx.fill();
       ctx.stroke();
-      this._drawModeIcon(activeLeg.mode, pillX + 26, pillY + pillH / 2, 22, activeLeg.color);
+      this._drawModeIcon(activeLeg.mode, pillX + 26, pillY + pillH / 2, 21, activeLeg.color);
       ctx.fillStyle = '#FFFFFF';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(pillTxt, pillX + 46, pillY + pillH / 2 + 1);
+      ctx.fillText(pillTxt, pillX + 46, pillY + pillH / 2 + 1, pillW - 58);
 
+      const subParts = [];
+      if (showCrumb && monName) subParts.push(monName);
       if (activeLeg.mode === 'flight') {
         const altStr = activeLeg.distanceKm > 650 ? 'ALT 35,000 FT' : 'ALT 24,000 FT';
+        subParts.push(nightBlend > 0.2 ? `NIGHT FLIGHT  •  ${altStr}` : altStr);
+      }
+      if (subParts.length) {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'alphabetic';
         ctx.font = `700 17px ${fontFamily}`;
-        ctx.fillStyle = 'rgba(203,213,225,0.82)';
-        ctx.fillText(nightBlend > 0.2 ? `NIGHT FLIGHT  •  ${altStr}` : altStr, STAGE_W / 2, 308);
+        ctx.fillStyle = 'rgba(203,213,225,0.86)';
+        ctx.fillText(subParts.join('  •  '), STAGE_W / 2, 308);
       }
 
       ctx.textAlign = 'center';
@@ -988,7 +1238,7 @@ export class GlobeReelEngine {
       ctx.restore();
     }
 
-    // Outro summary globe stats
+    // Outro summary globe stats + optional mode legend
     if (outroBlend > 0.01) {
       ctx.save();
       ctx.globalAlpha = outroBlend;
@@ -1005,6 +1255,10 @@ export class GlobeReelEngine {
       ctx.font = `700 24px ${fontFamily}`;
       ctx.fillStyle = 'rgba(226,232,240,0.92)';
       ctx.fillText(this.plan.title.toUpperCase(), STAGE_W / 2, 322);
+
+      if (this.plan.showModeLegend !== false && this.plan.lineStyleMode !== 'solid') {
+        this._drawLegendChip(STAGE_W / 2, 1468, outroBlend * 0.94);
+      }
 
       const cw = 900;
       const ch = 122;
@@ -1036,10 +1290,15 @@ export class GlobeReelEngine {
       ctx.restore();
     }
 
-    // Full-width 12-month color strip with always-colorful trip month labels
+    // Full-width 12-month color strip with replay wave sync
     if (t >= Math.max(0.6, this.introDur - 0.4)) {
       const barAlpha = easeOutCubic(clamp01((t - Math.max(0.6, this.introDur - 0.4)) / 0.35));
       const activeMonthIdx = isOutro ? -1 : activeLeg ? activeLeg.trip.monthIdx : -1;
+      const waveMonthIdx =
+        isOutro && outroPulseIdx >= 0 && outroPulseIdx < this.tripOrder.length
+          ? this.tripById.get(this.tripOrder[outroPulseIdx])?.monthIdx ?? -1
+          : -1;
+
       const activeTripProg = (() => {
         if (!activeLeg || isOutro) return 0;
         const tLegs = this.legs.filter((l) => l.trip.id === activeLeg.trip.id);
@@ -1061,7 +1320,7 @@ export class GlobeReelEngine {
       MONTHS_SHORT.forEach((mLabel, mIdx) => {
         const sx = padX + mIdx * (segW + gap);
         const tripColor = this.monthColors.get(mIdx) || null;
-        const isActive = !isOutro && mIdx === activeMonthIdx;
+        const isActive = (!isOutro && mIdx === activeMonthIdx) || (isOutro && mIdx === waveMonthIdx);
         const isPast = isOutro ? Boolean(tripColor) : activeMonthIdx >= 0 && mIdx < activeMonthIdx;
 
         const h = isActive ? 14 : tripColor ? (isOutro || isPast ? 10 : 7) : 4;
@@ -1084,16 +1343,16 @@ export class GlobeReelEngine {
         }
 
         if (isActive && tripColor) {
-          const fw = Math.max(h, segW * Math.max(0.24, activeTripProg));
+          const fw = isOutro ? segW : Math.max(h, segW * Math.max(0.24, activeTripProg));
           ctx.shadowColor = tripColor;
-          ctx.shadowBlur = 18;
+          ctx.shadowBlur = 20;
           ctx.fillStyle = tripColor;
           ctx.beginPath();
           ctx.roundRect(sx, y, fw, h, h / 2);
           ctx.fill();
         } else if (isPast && tripColor) {
           ctx.shadowColor = tripColor;
-          ctx.shadowBlur = isOutro ? 12 : 6;
+          ctx.shadowBlur = isOutro ? 10 : 6;
           ctx.fillStyle = tripColor;
           ctx.beginPath();
           ctx.roundRect(sx, y, segW, h, h / 2);
@@ -1112,7 +1371,7 @@ export class GlobeReelEngine {
           ctx.stroke();
         }
 
-        ctx.shadowBlur = tripColor ? (isActive || isOutro ? 12 : 6) : 0;
+        ctx.shadowBlur = tripColor ? (isActive || isOutro ? 14 : 6) : 0;
         ctx.shadowColor = tripColor || 'rgba(0,0,0,0.9)';
         if (tripColor) {
           ctx.font = isActive
@@ -1130,7 +1389,6 @@ export class GlobeReelEngine {
       ctx.restore();
     }
 
-    // Attribution footer
     ctx.save();
     ctx.globalAlpha = 0.45;
     ctx.textAlign = 'center';
@@ -1161,40 +1419,111 @@ export class GlobeReelEngine {
       pr.mat.opacity = (1 - p) * 0.52;
     });
 
+    const outroStartT = this.duration - this.outroDur;
+    const isOutro = clampedT >= outroStartT;
+    const useWave = this.plan.outroReplayWave !== false;
+    const useComet = this.plan.cometTail !== false;
+    const useShock = this.plan.arrivalShockwaves !== false;
+    const useMood = this.plan.ambientMood !== false;
+
+    let outroPulseIdx = -1;
+    const waveSlot = this.tripOrder.length > 0 ? Math.min(0.55, Math.max(0.32, (this.outroDur - 0.5) / Math.max(1, this.tripOrder.length))) : 0.42;
+    if (isOutro && useWave) {
+      const rel = clampedT - outroStartT - 0.15;
+      if (rel >= 0 && rel < this.tripOrder.length * waveSlot) {
+        outroPulseIdx = Math.floor(rel / waveSlot);
+      }
+    }
+
     let activeLeg = null;
     let activeFrac = 0;
     let currentKm = 0;
     let nightBlend = 0;
+    let goldenBlend = 0;
 
     for (const leg of this.legs) {
-      if (clampedT >= leg.t1) {
-        leg.tubeMesh.geometry.setDrawRange(0, leg.totalIndices);
-        leg.glowMesh.geometry.setDrawRange(0, leg.totalGlowIndices);
-        if (leg.shadowLine) leg.shadowLine.geometry.setDrawRange(0, leg.totalShadowVerts);
+      if (clampedT >= leg.t0 && clampedT < leg.t1) {
+        activeLeg = leg;
+        activeFrac = easeInOutSine(clamp01((clampedT - leg.t0) / (leg.t1 - leg.t0)));
+        currentKm = lerp(leg.startKm, leg.endKm, activeFrac);
+        if (leg.isNightReturn) nightBlend = Math.sin(activeFrac * Math.PI);
+        if (useMood && leg.isGoldenMood) goldenBlend = Math.sin(activeFrac * Math.PI) * 0.7;
+      } else if (clampedT >= leg.t1) {
         currentKm = leg.endKm;
-        activeLeg = leg;
+        if (!activeLeg || leg.t1 > activeLeg.t1) activeLeg = leg;
+      }
+    }
+
+    const activeTripId = !isOutro && activeLeg ? activeLeg.tripId : null;
+    for (const leg of this.legs) {
+      let prog = 0.0;
+      let op = 0.0;
+      let comet = 0.0;
+      let pulse = 0.0;
+
+      if (clampedT >= leg.t1) {
+        prog = 1.0;
+        if (isOutro) {
+          op = useWave ? 0.72 : 0.92;
+          if (outroPulseIdx >= 0 && this.tripOrder[outroPulseIdx] === leg.tripId) {
+            const localU = ((clampedT - outroStartT - 0.15) % waveSlot) / waveSlot;
+            pulse = Math.sin(localU * Math.PI);
+            op = 1.0;
+          } else if (useWave && outroPulseIdx >= this.tripOrder.length) {
+            op = 0.92;
+          }
+        } else {
+          op = useComet ? (leg.tripId === activeTripId ? 0.94 : 0.48) : 0.92;
+        }
       } else if (clampedT >= leg.t0 && clampedT < leg.t1) {
-        const f = easeInOutSine(clamp01((clampedT - leg.t0) / (leg.t1 - leg.t0)));
-        leg.tubeMesh.geometry.setDrawRange(0, Math.floor((leg.totalIndices * f) / 36) * 36);
-        leg.glowMesh.geometry.setDrawRange(0, Math.floor((leg.totalGlowIndices * f) / 36) * 36);
-        if (leg.shadowLine) leg.shadowLine.geometry.setDrawRange(0, Math.floor(leg.totalShadowVerts * f));
-        currentKm = lerp(leg.startKm, leg.endKm, f);
-        activeLeg = leg;
-        activeFrac = f;
-        if (leg.isNightReturn) nightBlend = Math.sin(f * Math.PI);
-      } else {
-        leg.tubeMesh.geometry.setDrawRange(0, 0);
-        leg.glowMesh.geometry.setDrawRange(0, 0);
-        if (leg.shadowLine) leg.shadowLine.geometry.setDrawRange(0, 0);
+        prog = activeFrac;
+        op = 1.0;
+        comet = useComet ? 1.0 : 0.0;
+      }
+
+      leg.tubeMat.uniforms.uProgress.value = prog;
+      leg.tubeMat.uniforms.uTime.value = clampedT;
+      leg.tubeMat.uniforms.uOpacity.value = op;
+      leg.tubeMat.uniforms.uComet.value = comet;
+      leg.tubeMat.uniforms.uPulse.value = pulse;
+
+      leg.glowMat.uniforms.uProgress.value = prog;
+      leg.glowMat.uniforms.uOpacity.value = prog > 0 ? op * 0.22 : 0.0;
+      leg.glowMat.uniforms.uPulse.value = pulse;
+
+      if (leg.shadowLine) {
+        leg.shadowLine.geometry.setDrawRange(0, Math.floor(leg.totalShadowVerts * prog));
+        leg.shadowLine.material.opacity = prog > 0 ? op * 0.22 : 0.0;
       }
     }
 
     if (this.earthMat) {
       this.earthMat.uniforms.uNightMix.value = nightBlend * 0.85;
+      this.earthMat.uniforms.uGolden.value = goldenBlend;
+    }
+    if (this.atmoMesh?.material?.uniforms?.uColor) {
+      this.atmoMesh.material.uniforms.uColor.value.set(
+        nightBlend > 0.25 ? '#60a5fa' : goldenBlend > 0.2 ? '#fbbf24' : '#22d3ee'
+      );
     }
 
-    const outroStartT = this.duration - this.outroDur;
-    const isOutro = clampedT >= outroStartT;
+    this.shockwaves.forEach((sw) => {
+      if (!useShock) {
+        sw.holder.visible = false;
+        return;
+      }
+      const age = clampedT - sw.tFire;
+      if (age >= 0 && age <= 0.9) {
+        const p = age / 0.9;
+        const sc = 0.35 + easeOutCubic(p) * 3.1;
+        sw.holder.visible = true;
+        sw.holder.children[0].scale.set(sc, sc, 1);
+        sw.mat.opacity = (1 - p) * 0.62;
+      } else {
+        sw.holder.visible = false;
+      }
+    });
+
     const outroShrink = isOutro ? 1 - easeInOutSine(clamp01((clampedT - outroStartT) / 0.9)) * 0.65 : 1.0;
 
     for (const [k, mesh] of this.nodeMap) {
@@ -1203,13 +1532,23 @@ export class GlobeReelEngine {
     }
     for (const [k, mon] of this.monumentMap) {
       const vt = this.visitedTimes.get(k);
+      let bounce = 1.0;
+      if (useShock) {
+        const evs = this.arrivalEvents.get(k) || [];
+        for (const evT of evs) {
+          const age = clampedT - evT;
+          if (age >= 0 && age <= 0.45) {
+            bounce = Math.max(bounce, 1.0 + Math.sin((age / 0.45) * Math.PI) * 0.34);
+          }
+        }
+      }
       if (vt === 0) {
         mon.visible = true;
-        mon.scale.setScalar(0.68 * outroShrink);
+        mon.scale.setScalar(0.68 * outroShrink * bounce);
       } else if (vt !== undefined && clampedT >= vt - 0.35) {
         mon.visible = true;
         const age = clamp01((clampedT - (vt - 0.35)) / 0.32);
-        mon.scale.setScalar(Math.max(0.01, easeOutBack(age) * 0.7 * outroShrink));
+        mon.scale.setScalar(Math.max(0.01, easeOutBack(age) * 0.7 * outroShrink * bounce));
       } else {
         mon.visible = false;
       }
@@ -1217,7 +1556,7 @@ export class GlobeReelEngine {
 
     this._updateVehicle(activeLeg, activeFrac);
     this.renderer.render(this.scene, this.camera);
-    this._drawHUD(clampedT, activeLeg, currentKm, activeFrac, nightBlend);
+    this._drawHUD(clampedT, activeLeg, currentKm, activeFrac, nightBlend, outroPulseIdx);
   }
 
   play() {

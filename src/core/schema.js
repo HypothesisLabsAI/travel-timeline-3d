@@ -1,9 +1,18 @@
-import { LIMITS, TRAVEL_MODES, TRIP_PALETTE, MONUMENT_OPTIONS } from './constants.js';
+import {
+  LIMITS,
+  TRAVEL_MODES,
+  TRIP_PALETTE,
+  MONUMENT_OPTIONS,
+  LINE_STYLE_MODES,
+  LINE_STYLE_OVERRIDES,
+} from './constants.js';
 import { haversineKm } from './geo.js';
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 const CC_RE = /^[A-Z]{2}$/;
 const ALLOWED_MONUMENTS = new Set(MONUMENT_OPTIONS.map((m) => m.id));
+const ALLOWED_LINE_MODES = new Set(LINE_STYLE_MODES.map((m) => m.id));
+const ALLOWED_LINE_OVERRIDES = new Set(LINE_STYLE_OVERRIDES.map((m) => m.id));
 
 export function cleanText(value, maxLen, fallback = '') {
   if (typeof value !== 'string') return fallback;
@@ -90,6 +99,23 @@ export function validatePlan(raw) {
     ? Math.max(0.6, Math.min(1.6, Number(vehicleScaleRaw.toFixed(2))))
     : 1.05;
 
+  const lineThicknessRaw = Number(raw.lineThickness);
+  const lineThickness = Number.isFinite(lineThicknessRaw)
+    ? Math.max(0.5, Math.min(2.2, Number(lineThicknessRaw.toFixed(2))))
+    : 1.0;
+
+  const lineStyleMode = typeof raw.lineStyleMode === 'string' && ALLOWED_LINE_MODES.has(raw.lineStyleMode)
+    ? raw.lineStyleMode
+    : 'by_mode';
+
+  const cometTail = raw.cometTail !== false;
+  const fanOutCorridors = raw.fanOutCorridors !== false;
+  const arrivalShockwaves = raw.arrivalShockwaves !== false;
+  const showRouteBreadcrumb = raw.showRouteBreadcrumb !== false;
+  const showModeLegend = raw.showModeLegend !== false;
+  const outroReplayWave = raw.outroReplayWave !== false;
+  const ambientMood = raw.ambientMood !== false;
+
   const rawTrips = Array.isArray(raw.trips) ? raw.trips.slice(0, LIMITS.MAX_TRIPS) : [];
   let legCounter = 0;
 
@@ -97,6 +123,7 @@ export function validatePlan(raw) {
     const monthNum = Math.round(Number(t?.monthIdx));
     const monthIdx = Number.isFinite(monthNum) && monthNum >= 0 && monthNum <= 11 ? monthNum : Math.min(11, ti * 2);
     const rawStops = Array.isArray(t?.stops) ? t.stops.slice(0, LIMITS.MAX_STOPS_PER_TRIP) : [];
+    const lineStyle = typeof t?.lineStyle === 'string' && ALLOWED_LINE_OVERRIDES.has(t.lineStyle) ? t.lineStyle : '';
 
     const stops = rawStops.map((s, si) => {
       const hasLeg = si > 0 && legCounter < LIMITS.MAX_TOTAL_LEGS;
@@ -124,6 +151,7 @@ export function validatePlan(raw) {
       name: cleanText(t?.name, LIMITS.MAX_TRIP_NAME_LEN, `TRIP ${String(ti + 1).padStart(2, '0')}`),
       monthIdx,
       color: cleanColor(t?.color, ti),
+      lineStyle,
       stops,
     };
   });
@@ -133,7 +161,7 @@ export function validatePlan(raw) {
   }
 
   return {
-    version: 1,
+    version: 2,
     eyebrow,
     title,
     year,
@@ -141,6 +169,15 @@ export function validatePlan(raw) {
     useRoadRoutes,
     showMonuments,
     vehicleScale,
+    lineThickness,
+    lineStyleMode,
+    cometTail,
+    fanOutCorridors,
+    arrivalShockwaves,
+    showRouteBreadcrumb,
+    showModeLegend,
+    outroReplayWave,
+    ambientMood,
     trips,
   };
 }
@@ -179,7 +216,7 @@ export function computePlanStats(plan) {
 // Shareable URL hash (strips heavy routePts so links stay compact & private)
 export function encodePlanToHash(plan) {
   const compact = {
-    v: 1,
+    v: 2,
     e: plan.eyebrow,
     t: plan.title,
     y: plan.year,
@@ -187,10 +224,22 @@ export function encodePlanToHash(plan) {
     r: plan.useRoadRoutes ? 1 : 0,
     m: plan.showMonuments ? 1 : 0,
     s: plan.vehicleScale,
+    lt: plan.lineThickness,
+    lm: plan.lineStyleMode,
+    fx: [
+      plan.cometTail ? 1 : 0,
+      plan.fanOutCorridors ? 1 : 0,
+      plan.arrivalShockwaves ? 1 : 0,
+      plan.showRouteBreadcrumb ? 1 : 0,
+      plan.showModeLegend ? 1 : 0,
+      plan.outroReplayWave ? 1 : 0,
+      plan.ambientMood ? 1 : 0,
+    ].join(''),
     trips: plan.trips.map((trip) => ({
       n: trip.name,
       mi: trip.monthIdx,
       c: trip.color,
+      ls: trip.lineStyle || '',
       st: trip.stops.map((stop, idx) => {
         const row = [stop.label, stop.lat, stop.lon, stop.country, stop.monument || ''];
         if (idx > 0) row.push(stop.mode);
@@ -220,6 +269,7 @@ export function decodePlanFromHash(hashStr) {
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const parsed = JSON.parse(new TextDecoder().decode(bytes));
     if (!parsed || !Array.isArray(parsed.trips)) return null;
+    const fx = typeof parsed.fx === 'string' ? parsed.fx : '1111111';
     const expanded = {
       eyebrow: parsed.e,
       title: parsed.t,
@@ -228,10 +278,20 @@ export function decodePlanFromHash(hashStr) {
       useRoadRoutes: parsed.r !== 0,
       showMonuments: parsed.m !== 0,
       vehicleScale: parsed.s,
+      lineThickness: parsed.lt,
+      lineStyleMode: parsed.lm,
+      cometTail: fx[0] !== '0',
+      fanOutCorridors: fx[1] !== '0',
+      arrivalShockwaves: fx[2] !== '0',
+      showRouteBreadcrumb: fx[3] !== '0',
+      showModeLegend: fx[4] !== '0',
+      outroReplayWave: fx[5] !== '0',
+      ambientMood: fx[6] !== '0',
       trips: parsed.trips.map((tr) => ({
         name: tr?.n,
         monthIdx: tr?.mi,
         color: tr?.c,
+        lineStyle: tr?.ls || '',
         stops: Array.isArray(tr?.st)
           ? tr.st.map((row, idx) => ({
               label: row?.[0],
