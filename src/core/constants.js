@@ -48,35 +48,57 @@ export const LINE_STYLE_TO_ID = {
   dashed: 3,
 };
 
+export const CURRENT_SCHEMA_VERSION = 2;
+
 export const TRIP_PALETTE = [
-  '#FFB830', // Gold
-  '#FF6B4A', // Coral
-  '#2FE5F5', // Cyan
+  '#FFB830', // Solar Gold
+  '#FF6B4A', // Coral Red
+  '#2FE5F5', // Sky Cyan
   '#FF45A8', // Hot Pink
-  '#5EF27C', // Mint
+  '#5EF27C', // Mint Green
   '#A78BFA', // Soft Violet
-  '#FACC15', // Amber
-  '#38BDF8', // Sky
+  '#FACC15', // Bright Amber
+  '#38BDF8', // Azure Blue
+  '#2DD4BF', // Bright Teal
+  '#A3E635', // Electric Lime
+  '#E879F9', // Orchid Magenta
+  '#FB7185', // Warm Rose
 ];
 
+export const TRIP_PALETTE_NAMES = {
+  '#FFB830': 'Solar Gold',
+  '#FF6B4A': 'Coral Red',
+  '#2FE5F5': 'Sky Cyan',
+  '#FF45A8': 'Hot Pink',
+  '#5EF27C': 'Mint Green',
+  '#A78BFA': 'Soft Violet',
+  '#FACC15': 'Bright Amber',
+  '#38BDF8': 'Azure Blue',
+  '#2DD4BF': 'Bright Teal',
+  '#A3E635': 'Electric Lime',
+  '#E879F9': 'Orchid Magenta',
+  '#FB7185': 'Warm Rose',
+};
+
 export const MONUMENT_OPTIONS = [
-  { id: '', label: 'None (marker dot)' },
-  { id: 'shaniwar_wada', label: 'Fort / Palace Gate' },
+  { id: '', label: 'None' },
+  { id: 'shaniwar_wada', label: 'Historic Fort' },
   { id: 'india_gate', label: 'Memorial Arch' },
   { id: 'charminar', label: 'Minaret Monument' },
   { id: 'golden_temple', label: 'Golden Shrine' },
   { id: 'meenakshi', label: 'Temple Tower' },
   { id: 'padmanabhaswamy', label: 'Grand Temple' },
+  { id: 'mahalaxmi', label: 'Temple Spire' },
   { id: 'bibi_ka_maqbara', label: 'Marble Dome' },
   { id: 'vidhana_soudha', label: 'Capitol Dome' },
-  { id: 'gateway_of_india', label: 'Harbour Arch' },
+  { id: 'gateway_of_india', label: 'Harbour Gateway' },
   { id: 'fishing_nets', label: 'Harbour Nets' },
   { id: 'pamban_bridge', label: 'Sea Bridge' },
   { id: 'lighthouse_cliff', label: 'Cliff Lighthouse' },
   { id: 'stupa', label: 'Mountain Stupa' },
   { id: 'pine_pagoda', label: 'Alpine Meadow' },
   { id: 'one_pillar_pagoda', label: 'Pagoda' },
-  { id: 'fansipan_terraces', label: 'Mountain Terraces' },
+  { id: 'fansipan_terraces', label: 'Highland Terraces' },
   { id: 'karst_bay', label: 'Limestone Bay' },
   { id: 'golden_bridge', label: 'Golden Bridge' },
   { id: 'cable_car', label: 'Cable Car' },
@@ -85,26 +107,26 @@ export const MONUMENT_OPTIONS = [
 
 export const MONUMENT_NAMES = {
   shaniwar_wada: 'Historic Fort',
-  charminar: 'Monument',
-  meenakshi: 'Temple',
-  pamban_bridge: 'Sea Bridge',
-  padmanabhaswamy: 'Grand Temple',
-  lighthouse_cliff: 'Lighthouse Cliff',
-  fishing_nets: 'Harbour',
-  vidhana_soudha: 'Grand Dome',
-  bibi_ka_maqbara: 'Marble Mausoleum',
-  india_gate: 'Triumphal Arch',
+  india_gate: 'Memorial Arch',
+  charminar: 'Minaret Monument',
   golden_temple: 'Golden Shrine',
-  stupa: 'Stupa',
-  pine_pagoda: 'Alpine Valley',
+  meenakshi: 'Temple Tower',
+  padmanabhaswamy: 'Grand Temple',
+  mahalaxmi: 'Temple Spire',
+  bibi_ka_maqbara: 'Marble Dome',
+  vidhana_soudha: 'Capitol Dome',
   gateway_of_india: 'Harbour Gateway',
+  fishing_nets: 'Harbour Nets',
+  pamban_bridge: 'Sea Bridge',
+  lighthouse_cliff: 'Cliff Lighthouse',
+  stupa: 'Mountain Stupa',
+  pine_pagoda: 'Alpine Meadow',
   one_pillar_pagoda: 'Pagoda',
   fansipan_terraces: 'Highland Terraces',
-  karst_bay: 'Emerald Bay',
-  golden_bridge: 'Sky Bridge',
+  karst_bay: 'Limestone Bay',
+  golden_bridge: 'Golden Bridge',
   cable_car: 'Cable Car',
-  bitexco_tower: 'Skyscraper',
-  mahalaxmi: 'Heritage Temple',
+  bitexco_tower: 'Modern Skyscraper',
 };
 
 // Security & stability caps enforced across imports, URL hashes, and UI
