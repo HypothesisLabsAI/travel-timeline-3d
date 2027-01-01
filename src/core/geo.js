@@ -58,9 +58,19 @@ export function countryCodeToFlagEmoji(code) {
   return String.fromCodePoint(...[...code].map((ch) => 127397 + ch.charCodeAt(0)));
 }
 
-// Client-side cache for geocode & route responses to minimize external calls
+// Bounded client-side caches for geocode & route responses
+const MAX_CACHE_ENTRIES = 100;
 const geocodeCache = new Map();
 const routeCache = new Map();
+
+function cacheSet(map, key, value) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+  }
+}
 
 export async function searchPlaces(query) {
   const q = String(query || '').trim().slice(0, 100);
@@ -68,56 +78,24 @@ export async function searchPlaces(query) {
   const cacheKey = q.toLowerCase();
   if (geocodeCache.has(cacheKey)) return geocodeCache.get(cacheKey);
 
-  // Try hardened Vercel / Vite proxy first
-  try {
-    const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
-      headers: { Accept: 'application/json' },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (Array.isArray(data?.results)) {
-        geocodeCache.set(cacheKey, data.results);
-        return data.results;
-      }
-    } else if (res.status === 429) {
-      throw new Error('Rate limit reached — please wait a few seconds.');
-    }
-  } catch (err) {
-    if (err && /rate limit/i.test(String(err.message))) throw err;
+  const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (res.status === 429) {
+    throw new Error('Rate limit reached — please wait a few seconds.');
   }
-
-  // Fallback for static-only hosts without serverless functions
-  const fallbackUrl = new URL('https://nominatim.openstreetmap.org/search');
-  fallbackUrl.searchParams.set('q', q);
-  fallbackUrl.searchParams.set('format', 'jsonv2');
-  fallbackUrl.searchParams.set('addressdetails', '1');
-  fallbackUrl.searchParams.set('limit', '6');
-  fallbackUrl.searchParams.set('accept-language', 'en');
-
-  const res = await fetch(fallbackUrl.toString(), { headers: { Accept: 'application/json' } });
-  if (!res.ok) throw new Error('Place search is temporarily unavailable.');
-  const raw = await res.json();
-  const results = (Array.isArray(raw) ? raw : [])
-    .map((item) => {
-      const lat = Number(item.lat);
-      const lon = Number(item.lon);
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-      const addr = item.address || {};
-      const label =
-        addr.city || addr.town || addr.village || addr.municipality || item.name || String(item.display_name || q).split(',')[0];
-      const cc = typeof addr.country_code === 'string' ? addr.country_code.toUpperCase() : 'UN';
-      return {
-        label: String(label).trim().slice(0, 60),
-        displayName: String(item.display_name || label).trim().slice(0, 140),
-        lat: Number(lat.toFixed(5)),
-        lon: Number(lon.toFixed(5)),
-        country: /^[A-Z]{2}$/.test(cc) ? cc : 'UN',
-        region: String(addr.state || addr.region || addr.country || '').trim().slice(0, 48),
-      };
-    })
-    .filter(Boolean);
-
-  geocodeCache.set(cacheKey, results);
+  if (res.status === 403) {
+    throw new Error('Place search is restricted to this site.');
+  }
+  if (res.status === 400) {
+    throw new Error('Please enter a valid place name (2+ characters).');
+  }
+  if (!res.ok) {
+    throw new Error('Place search is temporarily unavailable.');
+  }
+  const data = await res.json();
+  const results = Array.isArray(data?.results) ? data.results : [];
+  cacheSet(geocodeCache, cacheKey, results);
   return results;
 }
 
@@ -139,6 +117,9 @@ export async function fetchRoadRoute(fromStop, toStop) {
       toLon: String(toStop.lon),
     });
     const res = await fetch(`/api/route?${qs.toString()}`, { headers: { Accept: 'application/json' } });
+    if (res.status === 429 || res.status === 403 || res.status === 400) {
+      return { distanceKm: Number((straightKm * 1.18).toFixed(1)), pts: null };
+    }
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data?.pts) && data.pts.length >= 2) {
@@ -146,30 +127,7 @@ export async function fetchRoadRoute(fromStop, toStop) {
           distanceKm: Number.isFinite(Number(data.distanceKm)) ? Number(data.distanceKm) : Number((straightKm * 1.18).toFixed(1)),
           pts: data.pts,
         };
-        routeCache.set(key, result);
-        return result;
-      }
-    }
-  } catch {
-    // Graceful fallback below
-  }
-
-  // Fallback direct public OSRM (for static previews without serverless API)
-  try {
-    const url = `https://router.project-osrm.org/route/v1/driving/${fromStop.lon.toFixed(5)},${fromStop.lat.toFixed(5)};${toStop.lon.toFixed(5)},${toStop.lat.toFixed(5)}?overview=simplified&geometries=geojson`;
-    const res = await fetch(url);
-    if (res.ok) {
-      const data = await res.json();
-      const route = data?.routes?.[0];
-      const raw = route?.geometry?.coordinates;
-      if (Array.isArray(raw) && raw.length >= 2) {
-        const step = Math.max(1, Math.ceil(raw.length / 200));
-        const pts = raw.filter((_, idx) => idx % step === 0 || idx === raw.length - 1).map((p) => [Number(p[0].toFixed(5)), Number(p[1].toFixed(5))]);
-        const result = {
-          distanceKm: Number(((Number(route.distance) || straightKm * 1180) / 1000).toFixed(1)),
-          pts,
-        };
-        routeCache.set(key, result);
+        cacheSet(routeCache, key, result);
         return result;
       }
     }

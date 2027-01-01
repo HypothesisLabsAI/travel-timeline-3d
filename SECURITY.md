@@ -11,20 +11,23 @@
 ## Implemented Protections
 
 1. **Strict HTTP Security Headers (`vercel.json`)**
-   - `Content-Security-Policy` blocking inline scripts, `eval`, unknown origins, objects, and framing (`frame-ancestors 'none'`).
+   - `Content-Security-Policy`: `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests`.
+   - Self-hosted `Inter` web fonts (`/fonts/*.woff2`) — zero third-party Google Fonts IP/Referer leakage.
    - `Strict-Transport-Security` (`max-age=63072000; includeSubDomains; preload`).
-   - `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`.
+   - `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy` (camera, microphone, geolocation, payment, usb disabled), `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`.
 
 2. **SSRF-Safe Serverless Proxies (`api/geocode.js`, `api/route.js`)**
-   - `GET`-only endpoints with hardcoded upstream hosts (`nominatim.openstreetmap.org` and `router.project-osrm.org`).
-   - Strict coordinate bounds (`lat ∈ [-85, 85]`, `lon ∈ [-180, 180]`), query sanitization and length caps.
-   - 6-second `AbortController` timeouts, sliding-window per-IP rate limits, CDN edge caching (`s-maxage`), and shaped JSON outputs (never exposing raw upstream errors or stack traces).
+   - `GET`-only endpoints with `Sec-Fetch-Site` / `Origin` same-origin checks (`403` on cross-site requests).
+   - Hardcoded upstream hosts (`nominatim.openstreetmap.org` and `router.project-osrm.org`) with `redirect: 'error'` (prevents open-redirect SSRF).
+   - Strict coordinate bounds (`lat ∈ [-85, 85]`, `lon ∈ [-180, 180]`), server-side `4,800 km` straight-line route distance cap (`overview=simplified` above `1,500 km`), clamped `distanceKm ∈ [0, 12,000]`, query sanitization and length caps.
+   - Streaming byte-size caps on upstream responses (`256 KB` geocode, `2.5 MB` route), 6-second `AbortController` timeouts, sliding-window per-IP rate limits preferring trusted proxy headers (`x-vercel-forwarded-for` / `x-real-ip`), CDN edge caching (`s-maxage`), and shaped JSON outputs (never exposing raw upstream errors or stack traces).
    - Route geometries are arc-length resampled to at most `220` points per leg.
 
-3. **Client-Side Validation & XSS Prevention (`src/core/schema.js`)**
+3. **Client-Side Validation, Isolation & XSS Prevention (`src/core/schema.js`, `src/core/geo.js`, `src/ui/app.js`)**
+   - All browser geocoding and routing requests stay behind `/api/*` (`connect-src 'self'`), respecting `400`/`403`/`429` responses, with bounded FIFO caches (max `100` entries each).
    - Strict schema validation on all imported JSON files, URL hash plans, and user inputs.
    - Hard resource caps: max `12` trips, max `20` stops per trip, max `120` legs, max `80`-char labels, strict hex color and enum checks, duration clamped to `10–90s`.
-   - Zero raw `innerHTML` interpolation of user-controlled text — DOM uses `textContent` and canvas HUD uses `fillText()`.
+   - `Map`-based UI search state and zero raw `innerHTML` interpolation — DOM uses `textContent` and canvas HUD uses `fillText()`.
 
 ## Production Notes for Self-Hosters
 

@@ -1,10 +1,12 @@
 // Hardened Nominatim geocoding proxy (Vercel Serverless Function)
-// - GET only, strict query sanitization, allowlisted upstream host (SSRF-proof)
-// - Best-effort sliding-window IP rate limit + 6s AbortController timeout
-// - CDN edge caching + minimal shaped response (no raw upstream leakage)
+// - GET only, same-origin / Fetch-Site guard, strict query sanitization
+// - Allowlisted upstream host + redirect: 'error' (SSRF-proof)
+// - Bounded upstream response read (256 KB max) + 6s AbortController timeout
+// - Best-effort sliding-window IP rate limit + CDN edge caching
 
 const UPSTREAM_HOST = 'https://nominatim.openstreetmap.org/search';
 const MAX_QUERY_LEN = 100;
+const MAX_UPSTREAM_BYTES = 262_144;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 30;
 const ipBuckets = new Map();
@@ -28,11 +30,87 @@ function checkRateLimit(ip) {
 }
 
 function getClientIp(req) {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim().slice(0, 64);
+  const vercelFwd = req.headers['x-vercel-forwarded-for'];
+  if (typeof vercelFwd === 'string' && vercelFwd.trim().length > 0) {
+    return vercelFwd.split(',')[0].trim().slice(0, 64);
   }
-  return req.socket?.remoteAddress || 'unknown';
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim().length > 0) {
+    return realIp.trim().slice(0, 64);
+  }
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim().length > 0) {
+    // Prefer the rightmost edge-appended IP instead of client-spoofable leftmost value
+    const parts = fwd.split(',').map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1].slice(0, 64);
+  }
+  return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function isAllowedRequest(req) {
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (fetchSite === 'cross-site') return false;
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.length > 0) {
+    const reqHost = String(req.headers.host || '').trim().toLowerCase();
+    if (!reqHost) return false;
+    try {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      if (parsed.host.toLowerCase() !== reqHost) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function readJsonWithLimit(response, maxBytes) {
+  const clHeader = response.headers?.get?.('content-length');
+  if (clHeader) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      const err = new Error('Upstream response too large');
+      err.code = 'PAYLOAD_TOO_LARGE';
+      throw err;
+    }
+  }
+
+  let text;
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    const chunks = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancel errors
+        }
+        const err = new Error('Upstream response too large');
+        err.code = 'PAYLOAD_TOO_LARGE';
+        throw err;
+      }
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    text = chunks.join('');
+  } else {
+    text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      const err = new Error('Upstream response too large');
+      err.code = 'PAYLOAD_TOO_LARGE';
+      throw err;
+    }
+  }
+
+  return JSON.parse(text);
 }
 
 export default async function handler(req, res) {
@@ -42,6 +120,11 @@ export default async function handler(req, res) {
   if (req.method !== 'GET') {
     res.setHeader('Allow', 'GET');
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  if (!isAllowedRequest(req)) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({ error: 'Cross-site requests are not allowed' });
   }
 
   const rawQ = Array.isArray(req.query?.q) ? req.query.q[0] : req.query?.q;
@@ -56,6 +139,7 @@ export default async function handler(req, res) {
 
   if (!checkRateLimit(getClientIp(req))) {
     res.setHeader('Retry-After', '60');
+    res.setHeader('Cache-Control', 'no-store');
     return res.status(429).json({ error: 'Too many requests. Please wait a moment.' });
   }
 
@@ -72,6 +156,7 @@ export default async function handler(req, res) {
   try {
     const upstream = await fetch(url.toString(), {
       method: 'GET',
+      redirect: 'error',
       signal: controller.signal,
       headers: {
         'User-Agent': 'TravelTimeline3D/1.0 (https://github.com/HypothesisLabsAI/travel-timeline-3d)',
@@ -81,7 +166,7 @@ export default async function handler(req, res) {
     if (!upstream.ok) {
       return res.status(502).json({ error: 'Geocoding service temporarily unavailable' });
     }
-    const raw = await upstream.json();
+    const raw = await readJsonWithLimit(upstream, MAX_UPSTREAM_BYTES);
     if (!Array.isArray(raw)) {
       return res.status(502).json({ error: 'Unexpected geocoding response' });
     }

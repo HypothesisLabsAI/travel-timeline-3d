@@ -39,10 +39,21 @@ export default defineConfig({
       'Referrer-Policy': 'strict-origin-when-cross-origin',
     },
   },
+  preview: {
+    headers: {
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+    },
+  },
   plugins: [
     {
       name: 'local-api-proxies',
       configureServer(server) {
+        server.middlewares.use('/api/geocode', adaptVercelHandler(geocodeHandler));
+        server.middlewares.use('/api/route', adaptVercelHandler(routeHandler));
+      },
+      configurePreviewServer(server) {
         server.middlewares.use('/api/geocode', adaptVercelHandler(geocodeHandler));
         server.middlewares.use('/api/route', adaptVercelHandler(routeHandler));
       },

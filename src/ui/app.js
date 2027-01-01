@@ -65,7 +65,7 @@ export function mountStudio(root) {
   let expandedTripId = plan.trips[0]?.id || null;
   let routeStatus = { text: '', kind: '' };
   let isFetchingRoutes = false;
-  let searchState = {}; // tripId -> { query, results, loading, error }
+  let searchState = new Map(); // tripId -> { query, results, loading, error }
   let toastTimer = null;
   let exportState = { active: false, pct: 0, label: '' };
   let showSecurityModal = false;
@@ -728,8 +728,10 @@ export function mountStudio(root) {
         body.appendChild(stopsEl);
 
         // Add stop search box
-        if (!searchState[trip.id]) searchState[trip.id] = { query: '', results: [], loading: false, error: '' };
-        const st = searchState[trip.id];
+        if (!searchState.has(trip.id)) {
+          searchState.set(trip.id, { query: '', results: [], loading: false, error: '' });
+        }
+        const st = searchState.get(trip.id);
         const qInput = el('input', {
           type: 'text',
           className: 'input',
@@ -813,8 +815,9 @@ export function mountStudio(root) {
   }
 
   async function runCitySearch(tripId) {
-    const st = searchState[tripId];
-    if (!st || st.query.trim().length < 2) {
+    const st = searchState.get(tripId);
+    if (!st) return;
+    if (st.query.trim().length < 2) {
       st.error = 'Enter at least 2 characters to search.';
       renderSidebar();
       return;
