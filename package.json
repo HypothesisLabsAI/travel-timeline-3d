@@ -3,10 +3,16 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/*.test.js",
+    "check": "node -e \"import('node:fs').then(async fs=>{const path=await import('node:path');const {execFileSync}=await import('node:child_process');const walk=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>{const p=path.join(d,e.name);return e.isDirectory()?walk(p):p.endsWith('.js')?[p]:[]});const files=[...['api','src','tests'].filter(d=>fs.existsSync(d)).flatMap(walk),'vite.config.js'];for(const f of files)execFileSync(process.execPath,['--check',f],{stdio:'inherit'});console.log('Syntax OK ('+files.length+' files)');})\"",
+    "audit:prod": "npm audit --omit=dev --audit-level=high"
   },
   "devDependencies": {
     "vite": "^8.4.5"

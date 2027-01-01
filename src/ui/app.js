@@ -45,12 +45,27 @@ function fmtTime(sec) {
   return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function cleanText(val, maxLen) {
+  return String(val ?? '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+}
+
+function genUid(prefix) {
+  const rand = globalThis.crypto?.randomUUID?.()?.slice(0, 10)
+    || `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  return `${prefix}_${rand}`;
+}
+
 export function mountStudio(root) {
   // Initial state: URL hash -> localStorage -> Europe & Japan demo preset
   let plan = null;
+  let loadedFromHash = false;
+  let initialPresetId = '';
   const hashPlan = decodePlanFromHash(window.location.hash);
   if (hashPlan) {
     plan = hashPlan;
+    loadedFromHash = true;
   } else {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -59,16 +74,26 @@ export function mountStudio(root) {
       // Ignore corrupt localStorage
     }
   }
-  if (!plan) plan = validatePlan(clonePreset('europe-japan'));
+  if (!plan) {
+    plan = validatePlan(clonePreset('europe-japan'));
+    initialPresetId = 'europe-japan';
+  }
 
   let activeTab = 'trips';
   let expandedTripId = plan.trips[0]?.id || null;
-  let routeStatus = { text: '', kind: '' };
+  let routeStatus = loadedFromHash
+    ? { text: 'Shared plan loaded — click Fetch Real Roads to load street routes.', kind: '' }
+    : { text: '', kind: '' };
   let isFetchingRoutes = false;
-  let searchState = new Map(); // tripId -> { query, results, loading, error }
+  let routeFetchGen = 0;
+  let routeAbortController = null;
+  let routeFetchPending = false;
+  let searchState = new Map(); // tripId -> { query, results, loading, error, searchGen, searchAbort }
   let toastTimer = null;
-  let exportState = { active: false, pct: 0, label: '' };
   let showSecurityModal = false;
+  let engineReady = false;
+  let pendingPlanSync = null; // { resetTime: boolean } | null
+  let fetchRoutesBtn = null;
 
   // Refs updated without rebuilding the entire WebGL canvas
   const hudCanvas = el('canvas', { id: 'globe-stage', 'aria-label': '3D Globe Travel Reel Preview' });
@@ -98,6 +123,7 @@ export function mountStudio(root) {
     max: String(plan.durationSec),
     step: '0.05',
     value: '0',
+    disabled: true,
     'aria-label': 'Animation timeline scrubber',
   });
   const timeLabel = el('span', { className: 'transport-time', text: `00:00 / ${fmtTime(plan.durationSec)}` });
@@ -106,6 +132,7 @@ export function mountStudio(root) {
     id: 'btn-play',
     className: 'btn btn-primary',
     text: 'Play',
+    disabled: true,
     style: { minWidth: '72px' },
   });
   const restartBtn = el('button', {
@@ -113,6 +140,7 @@ export function mountStudio(root) {
     id: 'btn-restart',
     className: 'btn btn-ghost',
     text: '↺',
+    disabled: true,
     title: 'Restart from beginning',
     'aria-label': 'Restart animation',
   });
@@ -121,6 +149,12 @@ export function mountStudio(root) {
     id: 'btn-export-video',
     className: 'btn btn-primary',
     text: 'Export Video',
+    disabled: true,
+  });
+  const routeStatusEl = el('div', {
+    className: 'status-banner',
+    style: { display: 'none' },
+    role: 'status',
   });
 
   const sidebarScroll = el('div', { className: 'sidebar-scroll', id: 'sidebar-content' });
@@ -162,18 +196,42 @@ export function mountStudio(root) {
     className: 'select select-compact',
     'aria-label': 'Load demo preset',
   });
+  presetSelect.appendChild(el('option', { value: '', text: 'Custom' }));
   PRESETS.forEach((p) => {
     presetSelect.appendChild(el('option', { value: p.id, text: p.label }));
   });
-  presetSelect.value = 'europe-japan';
+  presetSelect.value = initialPresetId;
   presetSelect.addEventListener('change', () => {
+    if (engine.exporting || !presetSelect.value) return;
+    cancelRouteFetches();
+    cancelAllSearches();
+    routeStatus = { text: '', kind: '' };
+    updateRouteStatusDom();
+    loadedFromHash = false;
     plan = validatePlan(clonePreset(presetSelect.value));
     expandedTripId = plan.trips[0]?.id || null;
     persistPlan();
-    engine?.setPlan(plan, { resetTime: true });
+    syncEnginePlan(true);
     renderSidebar();
     showToast(`Loaded "${PRESETS.find((p) => p.id === presetSelect.value)?.label || 'preset'}"`);
     if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
+  });
+
+  const shareLinkBtn = el('button', {
+    type: 'button',
+    id: 'btn-share-link',
+    className: 'btn btn-ghost',
+    text: 'Share Link',
+    onClick: handleShareLink,
+  });
+  const importJsonBtn = el('button', {
+    type: 'button',
+    id: 'btn-import-json',
+    className: 'btn btn-ghost',
+    text: 'Import JSON',
+    onClick: () => {
+      if (!engine.exporting) fileInput.click();
+    },
   });
 
   // Topbar
@@ -187,13 +245,7 @@ export function mountStudio(root) {
     ]),
     el('div', { className: 'topbar-actions' }, [
       presetSelect,
-      el('button', {
-        type: 'button',
-        id: 'btn-share-link',
-        className: 'btn btn-ghost',
-        text: 'Share Link',
-        onClick: handleShareLink,
-      }),
+      shareLinkBtn,
       el('button', {
         type: 'button',
         id: 'btn-export-json',
@@ -201,33 +253,26 @@ export function mountStudio(root) {
         text: 'Save JSON',
         onClick: handleExportJson,
       }),
-      el('button', {
-        type: 'button',
-        id: 'btn-import-json',
-        className: 'btn btn-ghost',
-        text: 'Import JSON',
-        onClick: () => fileInput.click(),
-      }),
+      importJsonBtn,
       el('button', {
         type: 'button',
         id: 'btn-security',
         className: 'btn btn-ghost',
         text: 'Privacy',
-        onClick: () => {
-          showSecurityModal = true;
-          renderModal();
-        },
+        onClick: openSecurityModal,
       }),
       exportBtn,
       fileInput,
     ]),
   ]);
 
+  const sidebar = el('aside', { className: 'sidebar', 'aria-label': 'Trip builder controls' }, [
+    el('div', { className: 'tabs' }, [tabTripsBtn, tabStyleBtn]),
+    sidebarScroll,
+  ]);
+
   const workspace = el('main', { className: 'workspace' }, [
-    el('aside', { className: 'sidebar', 'aria-label': 'Trip builder controls' }, [
-      el('div', { className: 'tabs' }, [tabTripsBtn, tabStyleBtn]),
-      sidebarScroll,
-    ]),
+    sidebar,
     el('section', { className: 'stage-pane', 'aria-label': 'Live reel preview' }, [
       el('div', { className: 'canvas-frame' }, [hudCanvas, loadingOverlay, exportOverlay]),
       el('div', { className: 'transport-bar' }, [playBtn, restartBtn, scrubber, timeLabel]),
@@ -236,6 +281,8 @@ export function mountStudio(root) {
 
   root.appendChild(el('div', { className: 'studio-shell' }, [topbar, workspace, toastEl, modalHost]));
 
+  let contextLost = false;
+
   // Engine initialization
   const engine = new GlobeReelEngine(hudCanvas, {
     onTimeUpdate: (t, dur) => {
@@ -243,30 +290,52 @@ export function mountStudio(root) {
       scrubber.value = String(t);
       timeLabel.textContent = `${fmtTime(t)} / ${fmtTime(dur)}`;
     },
-    onStateChange: ({ playing, exporting }) => {
+    onStateChange: ({ playing, exporting, contextLost: ctxLost }) => {
+      if (typeof ctxLost === 'boolean' && ctxLost !== contextLost) {
+        contextLost = ctxLost;
+        showToast(
+          contextLost
+            ? 'WebGL graphics context lost — playback and export paused.'
+            : 'WebGL graphics context restored.',
+          contextLost
+        );
+      }
       playBtn.textContent = playing ? 'Pause' : 'Play';
-      playBtn.disabled = exporting;
-      scrubber.disabled = exporting;
-      restartBtn.disabled = exporting;
-      exportBtn.disabled = exporting;
+      const locked = !engineReady || exporting || contextLost;
+      playBtn.disabled = locked;
+      scrubber.disabled = locked;
+      restartBtn.disabled = locked;
+      exportBtn.disabled = locked;
+      presetSelect.disabled = exporting;
+      importJsonBtn.disabled = exporting;
+      shareLinkBtn.disabled = exporting;
+      sidebar.inert = Boolean(exporting);
       exportOverlay.style.display = exporting ? 'flex' : 'none';
+      if (!exporting && pendingPlanSync && engineReady && !contextLost) {
+        flushPendingPlanSync();
+      }
     },
   });
 
-  playBtn.addEventListener('click', () => engine.togglePlay());
+  playBtn.addEventListener('click', () => {
+    if (!engineReady || engine.exporting || contextLost) return;
+    engine.togglePlay();
+  });
   restartBtn.addEventListener('click', () => {
+    if (!engineReady || engine.exporting || contextLost) return;
     engine.seek(0);
     engine.play();
   });
   scrubber.addEventListener('input', () => {
+    if (!engineReady || engine.exporting || contextLost) return;
     engine.pause();
     engine.seek(Number(scrubber.value));
   });
 
   exportBtn.addEventListener('click', async () => {
-    if (engine.exporting) return;
-    exportState = { active: true, pct: 0, label: `Recording ${plan.durationSec}s vertical video…` };
-    exportLabel.textContent = exportState.label;
+    if (!engineReady || engine.exporting || contextLost) return;
+    const exportSnap = { title: plan.title, year: plan.year };
+    exportLabel.textContent = `Recording ${plan.durationSec}s vertical video…`;
     exportBarFill.style.width = '0%';
     try {
       const result = await engine.exportVideo((pct, t, dur) => {
@@ -274,14 +343,19 @@ export function mountStudio(root) {
         exportLabel.textContent = `Recording ${fmtTime(t)} / ${fmtTime(dur)} (${Math.round(pct * 100)}%)`;
       });
       if (!result) {
-        showToast('Export cancelled');
+        showToast(
+          contextLost
+            ? 'Export stopped — WebGL graphics context was lost.'
+            : 'Export cancelled',
+          contextLost
+        );
         return;
       }
       const url = URL.createObjectURL(result.blob);
       const a = document.createElement('a');
-      const slug = plan.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'travel-reel';
+      const slug = exportSnap.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'travel-reel';
       a.href = url;
-      a.download = `${slug}-${plan.year}.${result.ext}`;
+      a.download = `${slug}-${exportSnap.year}.${result.ext}`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -289,25 +363,37 @@ export function mountStudio(root) {
       showToast(`Exported ${result.ext.toUpperCase()} (${(result.blob.size / 1_048_576).toFixed(1)} MB)`);
     } catch (err) {
       showToast(err?.message || 'Video export failed', true);
+    } finally {
+      if (!engine.exporting && pendingPlanSync && engineReady) {
+        flushPendingPlanSync();
+      }
     }
   });
 
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files?.[0];
     fileInput.value = '';
-    if (!file) return;
+    if (!file || engine.exporting) return;
     if (file.size > LIMITS.MAX_IMPORT_BYTES) {
       showToast('File too large (max 1.5 MB).', true);
       return;
     }
     try {
       const parsed = JSON.parse(await file.text());
-      plan = validatePlan(parsed);
+      const nextPlan = validatePlan(parsed);
+      cancelRouteFetches();
+      cancelAllSearches();
+      routeStatus = { text: '', kind: '' };
+      updateRouteStatusDom();
+      loadedFromHash = false;
+      plan = nextPlan;
+      presetSelect.value = '';
       expandedTripId = plan.trips[0]?.id || null;
       persistPlan();
-      engine.setPlan(plan, { resetTime: true });
+      syncEnginePlan(true);
       renderSidebar();
       showToast('Imported plan successfully');
+      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
     } catch (err) {
       showToast(err?.message || 'Invalid JSON plan file', true);
     }
@@ -336,74 +422,208 @@ export function mountStudio(root) {
     tabStyleBtn.classList.toggle('active', activeTab === 'style');
   }
 
+  function syncEnginePlan(resetTime = false) {
+    if (!engineReady || engine.exporting) {
+      pendingPlanSync = { resetTime: Boolean(pendingPlanSync?.resetTime || resetTime) };
+      return;
+    }
+    engine.setPlan(plan, { resetTime });
+  }
+
+  function flushPendingPlanSync() {
+    if (!pendingPlanSync || !engineReady || engine.exporting) return;
+    const { resetTime } = pendingPlanSync;
+    pendingPlanSync = null;
+    engine.setPlan(plan, { resetTime });
+  }
+
   function commitPlan({ resetTime = false, rerender = true } = {}) {
     persistPlan();
-    engine.setPlan(plan, { resetTime });
+    syncEnginePlan(resetTime);
     if (rerender) renderSidebar();
   }
 
+  function updateRouteStatusDom() {
+    if (routeStatus.text) {
+      routeStatusEl.textContent = routeStatus.text;
+      routeStatusEl.className = `status-banner ${routeStatus.kind || ''}`.trim();
+      routeStatusEl.style.display = '';
+    } else {
+      routeStatusEl.textContent = '';
+      routeStatusEl.className = 'status-banner';
+      routeStatusEl.style.display = 'none';
+    }
+  }
+
+  function updateFetchRoutesBtn() {
+    if (!fetchRoutesBtn) return;
+    fetchRoutesBtn.textContent = isFetchingRoutes ? 'Fetching…' : 'Fetch Real Roads';
+    fetchRoutesBtn.disabled = isFetchingRoutes || !plan.useRoadRoutes;
+  }
+
+  function updateStopDistDom(stopId, distKm) {
+    if (!stopId || !(distKm > 0)) return;
+    const tags = sidebarScroll.querySelectorAll('.dist-tag[data-stop-dist-id]');
+    for (const tag of tags) {
+      if (tag.getAttribute('data-stop-dist-id') === stopId) {
+        tag.textContent = `${Math.round(distKm).toLocaleString('en-US')} km`;
+      }
+    }
+  }
+
+  function cancelRouteFetches() {
+    routeFetchGen += 1;
+    routeFetchPending = false;
+    if (routeAbortController) {
+      routeAbortController.abort();
+      routeAbortController = null;
+    }
+  }
+
+  function cancelTripSearch(st) {
+    if (!st) return;
+    st.searchGen = (st.searchGen || 0) + 1;
+    if (st.searchAbort) {
+      st.searchAbort.abort();
+      st.searchAbort = null;
+    }
+    st.loading = false;
+  }
+
+  function cancelAllSearches() {
+    for (const st of searchState.values()) {
+      cancelTripSearch(st);
+    }
+    searchState.clear();
+  }
+
   async function enrichRoadRoutes({ quiet = false } = {}) {
-    if (isFetchingRoutes || !plan.useRoadRoutes) return;
+    if (!plan.useRoadRoutes) return;
+    if (isFetchingRoutes) {
+      routeFetchPending = true;
+      return;
+    }
     const tasks = [];
     for (const trip of plan.trips) {
       for (let i = 1; i < trip.stops.length; i++) {
         const stop = trip.stops[i];
         if (stop.mode !== 'flight' && (!Array.isArray(stop.routePts) || stop.routePts.length < 2)) {
-          tasks.push({ from: trip.stops[i - 1], to: stop });
+          tasks.push({ trip, si: i, from: trip.stops[i - 1], to: stop });
         }
       }
     }
     if (tasks.length === 0) {
       if (!quiet) {
         routeStatus = { text: 'All ground legs already use real map paths.', kind: 'ok' };
-        renderSidebar();
+        updateRouteStatusDom();
       }
       return;
     }
 
+    const gen = ++routeFetchGen;
+    const abortController = new AbortController();
+    routeAbortController = abortController;
+    const { signal } = abortController;
     isFetchingRoutes = true;
     let done = 0;
     let fetched = 0;
+    let changed = false;
+    let stoppedEarly = false;
     routeStatus = { text: `Fetching real road paths (0/${tasks.length})…`, kind: '' };
-    renderSidebar();
+    updateRouteStatusDom();
+    updateFetchRoutesBtn();
 
     try {
       for (const task of tasks) {
-        const res = await fetchRoadRoute(task.from, task.to);
+        if (gen !== routeFetchGen || signal.aborted) break;
+        const res = await fetchRoadRoute(task.from, task.to, { signal });
+        if (gen !== routeFetchGen || signal.aborted) break;
+        if (res?.rateLimited) {
+          stoppedEarly = true;
+          routeFetchPending = false;
+          routeStatus = {
+            text: 'Rate limit reached — pause a moment then click Fetch Real Roads.',
+            kind: 'error',
+          };
+          updateRouteStatusDom();
+          break;
+        }
+        if (res?.forbidden) {
+          stoppedEarly = true;
+          routeFetchPending = false;
+          routeStatus = {
+            text: 'Road routing is restricted to this site.',
+            kind: 'error',
+          };
+          updateRouteStatusDom();
+          break;
+        }
         done += 1;
-        if (res.pts && res.pts.length >= 2) {
-          task.to.routePts = res.pts;
-          task.to.distanceKm = res.distanceKm;
-          fetched += 1;
-        } else if (res.distanceKm > 0) {
-          task.to.distanceKm = res.distanceKm;
+        if (
+          plan.trips.includes(task.trip) &&
+          task.trip.stops[task.si - 1] === task.from &&
+          task.trip.stops[task.si] === task.to &&
+          task.to.mode !== 'flight'
+        ) {
+          if (res?.pts && res.pts.length >= 2) {
+            task.to.routePts = res.pts;
+            task.to.distanceKm = res.distanceKm;
+            fetched += 1;
+            changed = true;
+            updateStopDistDom(task.to.id, res.distanceKm);
+          } else if (res?.distanceKm > 0) {
+            task.to.distanceKm = res.distanceKm;
+            changed = true;
+            updateStopDistDom(task.to.id, res.distanceKm);
+          }
         }
         routeStatus = { text: `Fetching real road paths (${done}/${tasks.length})…`, kind: '' };
-        renderSidebar();
+        updateRouteStatusDom();
       }
-      routeStatus = {
-        text: fetched > 0 ? `Updated ${fetched} real map route${fetched === 1 ? '' : 's'}.` : 'Using curved routes (road paths unavailable for these legs).',
-        kind: fetched > 0 ? 'ok' : '',
-      };
-      isFetchingRoutes = false;
-      commitPlan({ resetTime: false, rerender: true });
-    } catch {
+      if (gen === routeFetchGen && !signal.aborted) {
+        if (!stoppedEarly) {
+          routeStatus = {
+            text: fetched > 0
+              ? `Updated ${fetched} real map route${fetched === 1 ? '' : 's'}.`
+              : 'Using curved routes (road paths unavailable for these legs).',
+            kind: fetched > 0 ? 'ok' : '',
+          };
+          updateRouteStatusDom();
+        }
+        if (changed) {
+          commitPlan({ resetTime: false, rerender: false });
+        }
+      }
+    } catch (err) {
+      if (err?.name === 'AbortError' || gen !== routeFetchGen) return;
       routeStatus = { text: 'Could not reach routing API; using smooth curved fallback.', kind: 'error' };
-      isFetchingRoutes = false;
-      renderSidebar();
+      updateRouteStatusDom();
     } finally {
+      if (routeAbortController === abortController) {
+        routeAbortController = null;
+      }
       isFetchingRoutes = false;
+      updateFetchRoutesBtn();
+      if (routeFetchPending && plan.useRoadRoutes) {
+        routeFetchPending = false;
+        void enrichRoadRoutes({ quiet: true });
+      }
     }
   }
 
   async function handleShareLink() {
+    if (engine.exporting) return;
     try {
       const hash = encodePlanToHash(plan);
       const url = `${window.location.origin}${window.location.pathname}${hash}`;
       window.history.replaceState(null, '', hash);
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(url);
-        showToast('Shareable link copied (stored in URL hash only)');
+        try {
+          await navigator.clipboard.writeText(url);
+          showToast('Shareable link copied (stored in URL hash only)');
+        } catch {
+          showToast('Share link added to address bar');
+        }
       } else {
         showToast('Share link added to address bar');
       }
@@ -440,7 +660,7 @@ export function mountStudio(root) {
       }
     }
     const color = TRIP_PALETTE[plan.trips.length % TRIP_PALETTE.length];
-    const id = `trip_${Date.now().toString(36)}`;
+    const id = genUid('trip');
     const prevStop = plan.trips[0]?.stops[0] || { label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: '' };
     plan.trips.push({
       id,
@@ -449,7 +669,7 @@ export function mountStudio(root) {
       color,
       stops: [
         {
-          id: `s_${Date.now().toString(36)}`,
+          id: genUid('s'),
           label: prevStop.label,
           lat: prevStop.lat,
           lon: prevStop.lon,
@@ -466,6 +686,15 @@ export function mountStudio(root) {
   function renderTripsTab() {
     const frag = document.createDocumentFragment();
 
+    fetchRoutesBtn = el('button', {
+      type: 'button',
+      id: 'btn-fetch-routes',
+      className: 'btn btn-subtle',
+      text: isFetchingRoutes ? 'Fetching…' : 'Fetch Real Roads',
+      disabled: isFetchingRoutes || !plan.useRoadRoutes,
+      onClick: () => enrichRoadRoutes({ quiet: false }),
+    });
+
     frag.appendChild(
       el('div', { className: 'toolbar-row' }, [
         el('button', {
@@ -475,25 +704,12 @@ export function mountStudio(root) {
           text: '+ Add Trip',
           onClick: addTrip,
         }),
-        el('button', {
-          type: 'button',
-          id: 'btn-fetch-routes',
-          className: 'btn btn-subtle',
-          text: isFetchingRoutes ? 'Fetching…' : 'Fetch Real Roads',
-          disabled: isFetchingRoutes || !plan.useRoadRoutes,
-          onClick: () => enrichRoadRoutes({ quiet: false }),
-        }),
+        fetchRoutesBtn,
       ])
     );
 
-    if (routeStatus.text) {
-      frag.appendChild(
-        el('div', {
-          className: `status-banner ${routeStatus.kind || ''}`,
-          text: routeStatus.text,
-        })
-      );
-    }
+    updateRouteStatusDom();
+    frag.appendChild(routeStatusEl);
 
     const list = el('div', { className: 'trip-list' });
     plan.trips.forEach((trip, ti) => {
@@ -540,7 +756,7 @@ export function mountStudio(root) {
           maxlength: String(LIMITS.MAX_TRIP_NAME_LEN),
           'aria-label': 'Trip name',
           onChange: (ev) => {
-            trip.name = ev.target.value.trim().slice(0, LIMITS.MAX_TRIP_NAME_LEN) || trip.name;
+            trip.name = cleanText(ev.target.value, LIMITS.MAX_TRIP_NAME_LEN) || trip.name;
             commitPlan({ rerender: true });
           },
         });
@@ -561,7 +777,9 @@ export function mountStudio(root) {
           value: trip.color,
           'aria-label': 'Trip color',
           onInput: (ev) => {
-            trip.color = ev.target.value.toUpperCase();
+            const v = String(ev.target.value || '').trim();
+            if (!HEX_COLOR_RE.test(v)) return;
+            trip.color = v.toUpperCase();
             commitPlan({ rerender: false });
           },
           onChange: () => renderSidebar(),
@@ -594,6 +812,9 @@ export function mountStudio(root) {
             text: 'Delete Trip',
             disabled: plan.trips.length <= 1,
             onClick: () => {
+              cancelTripSearch(searchState.get(trip.id));
+              searchState.delete(trip.id);
+              cancelRouteFetches();
               plan.trips.splice(ti, 1);
               expandedTripId = plan.trips[0]?.id || null;
               commitPlan({ rerender: true });
@@ -633,6 +854,7 @@ export function mountStudio(root) {
               className: 'mode-select',
               'aria-label': `Travel mode from ${prev.label} to ${stop.label}`,
               onChange: (ev) => {
+                cancelRouteFetches();
                 stop.mode = ev.target.value;
                 stop.routePts = null;
                 stop.distanceKm = null;
@@ -650,7 +872,11 @@ export function mountStudio(root) {
               el('div', { className: 'leg-connector' }, [
                 el('div', { className: 'leg-line', style: { background: trip.color } }),
                 modeSel,
-                el('span', { className: 'dist-tag', text: `${Math.round(dist).toLocaleString('en-US')} km` }),
+                el('span', {
+                  className: 'dist-tag',
+                  'data-stop-dist-id': stop.id,
+                  text: `${Math.round(dist).toLocaleString('en-US')} km`,
+                }),
               ])
             );
           }
@@ -681,12 +907,18 @@ export function mountStudio(root) {
                     title: 'Move up',
                     disabled: si === 0,
                     onClick: () => {
+                      cancelRouteFetches();
                       [trip.stops[si - 1], trip.stops[si]] = [trip.stops[si], trip.stops[si - 1]];
                       trip.stops[si].routePts = null;
                       trip.stops[si].distanceKm = null;
                       trip.stops[si - 1].routePts = null;
                       trip.stops[si - 1].distanceKm = null;
+                      if (trip.stops[si + 1]) {
+                        trip.stops[si + 1].routePts = null;
+                        trip.stops[si + 1].distanceKm = null;
+                      }
                       commitPlan({ rerender: true });
+                      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
                     },
                   }),
                   el('button', {
@@ -696,12 +928,18 @@ export function mountStudio(root) {
                     title: 'Move down',
                     disabled: si === trip.stops.length - 1,
                     onClick: () => {
+                      cancelRouteFetches();
                       [trip.stops[si + 1], trip.stops[si]] = [trip.stops[si], trip.stops[si + 1]];
                       trip.stops[si].routePts = null;
                       trip.stops[si].distanceKm = null;
                       trip.stops[si + 1].routePts = null;
                       trip.stops[si + 1].distanceKm = null;
+                      if (trip.stops[si + 2]) {
+                        trip.stops[si + 2].routePts = null;
+                        trip.stops[si + 2].distanceKm = null;
+                      }
                       commitPlan({ rerender: true });
+                      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
                     },
                   }),
                   el('button', {
@@ -711,12 +949,14 @@ export function mountStudio(root) {
                     title: 'Remove stop',
                     disabled: trip.stops.length <= 1,
                     onClick: () => {
+                      cancelRouteFetches();
                       trip.stops.splice(si, 1);
                       if (trip.stops[si]) {
                         trip.stops[si].routePts = null;
                         trip.stops[si].distanceKm = null;
                       }
                       commitPlan({ rerender: true });
+                      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
                     },
                   }),
                 ]),
@@ -729,7 +969,7 @@ export function mountStudio(root) {
 
         // Add stop search box
         if (!searchState.has(trip.id)) {
-          searchState.set(trip.id, { query: '', results: [], loading: false, error: '' });
+          searchState.set(trip.id, { query: '', results: [], loading: false, error: '', searchGen: 0, searchAbort: null });
         }
         const st = searchState.get(trip.id);
         const qInput = el('input', {
@@ -745,7 +985,7 @@ export function mountStudio(root) {
           onKeydown: (ev) => {
             if (ev.key === 'Enter') {
               ev.preventDefault();
-              void runCitySearch(trip.id);
+              if (!st.loading) void runCitySearch(trip.id);
             }
           },
         });
@@ -773,11 +1013,21 @@ export function mountStudio(root) {
                     showToast(`Max ${LIMITS.MAX_STOPS_PER_TRIP} stops per trip.`, true);
                     return;
                   }
+                  if (trip.stops.length > 0) {
+                    const totalLegs = plan.trips.reduce(
+                      (sum, tr) => sum + Math.max(0, tr.stops.length - 1),
+                      0
+                    );
+                    if (totalLegs >= LIMITS.MAX_TOTAL_LEGS) {
+                      showToast(`Max ${LIMITS.MAX_TOTAL_LEGS} total legs across all trips.`, true);
+                      return;
+                    }
+                  }
                   const prev = trip.stops[trip.stops.length - 1];
                   const dist = prev ? haversineKm(prev.lat, prev.lon, r.lat, r.lon) : 0;
                   const defaultMode = dist > 650 ? 'flight' : dist > 180 ? 'train' : 'car';
                   trip.stops.push({
-                    id: `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                    id: genUid('s'),
                     label: r.label,
                     lat: r.lat,
                     lon: r.lon,
@@ -787,6 +1037,7 @@ export function mountStudio(root) {
                     routePts: null,
                     distanceKm: null,
                   });
+                  cancelTripSearch(st);
                   st.query = '';
                   st.results = [];
                   st.error = '';
@@ -816,24 +1067,44 @@ export function mountStudio(root) {
 
   async function runCitySearch(tripId) {
     const st = searchState.get(tripId);
-    if (!st) return;
-    if (st.query.trim().length < 2) {
+    if (!st || st.loading) return;
+    const query = st.query.trim();
+    if (query.length < 2) {
       st.error = 'Enter at least 2 characters to search.';
       renderSidebar();
       return;
     }
+    const gen = (st.searchGen || 0) + 1;
+    st.searchGen = gen;
+    if (st.searchAbort) st.searchAbort.abort();
+    const abortCtrl = new AbortController();
+    st.searchAbort = abortCtrl;
     st.loading = true;
     st.error = '';
     renderSidebar();
     try {
-      const results = await searchPlaces(st.query);
+      const results = await searchPlaces(query, { signal: abortCtrl.signal });
+      if (searchState.get(tripId) !== st || st.searchGen !== gen || abortCtrl.signal.aborted) return;
       st.results = results;
       if (results.length === 0) st.error = 'No matching places found.';
     } catch (err) {
+      if (
+        err?.name === 'AbortError' ||
+        searchState.get(tripId) !== st ||
+        st.searchGen !== gen ||
+        abortCtrl.signal.aborted
+      ) {
+        return;
+      }
       st.error = err?.message || 'Search failed. Please try again.';
     } finally {
-      st.loading = false;
-      renderSidebar();
+      if (searchState.get(tripId) === st && st.searchGen === gen) {
+        st.loading = false;
+        st.searchAbort = null;
+        if (activeTab === 'trips' && expandedTripId === tripId) {
+          renderSidebar();
+        }
+      }
     }
   }
 
@@ -882,7 +1153,9 @@ export function mountStudio(root) {
         value: plan.eyebrow,
         maxlength: String(LIMITS.MAX_TITLE_LEN),
         onChange: (ev) => {
-          plan.eyebrow = ev.target.value.trim().slice(0, LIMITS.MAX_TITLE_LEN) || `MY ${plan.year}, IN MOTION`;
+          const clean = cleanText(ev.target.value, LIMITS.MAX_TITLE_LEN) || `MY ${plan.year}, IN MOTION`;
+          plan.eyebrow = clean;
+          ev.target.value = clean;
           commitPlan({ rerender: false });
         },
       })
@@ -896,7 +1169,9 @@ export function mountStudio(root) {
         value: plan.title,
         maxlength: String(LIMITS.MAX_TITLE_LEN),
         onChange: (ev) => {
-          plan.title = ev.target.value.trim().slice(0, LIMITS.MAX_TITLE_LEN) || `My ${plan.year}`;
+          const clean = cleanText(ev.target.value, LIMITS.MAX_TITLE_LEN) || `My ${plan.year}`;
+          plan.title = clean;
+          ev.target.value = clean;
           commitPlan({ rerender: false });
         },
       })
@@ -952,7 +1227,9 @@ export function mountStudio(root) {
       onInput: (ev) => {
         plan.vehicleScale = Number(ev.target.value);
         scaleVal.textContent = `${plan.vehicleScale.toFixed(2)}×`;
-        engine.renderAt(engine.currentTime);
+        if (engineReady && !engine.exporting) {
+          engine.renderAt(engine.currentTime);
+        }
       },
       onChange: () => persistPlan(),
     });
@@ -985,6 +1262,7 @@ export function mountStudio(root) {
           checked: plan.useRoadRoutes,
           onChange: (ev) => {
             plan.useRoadRoutes = ev.target.checked;
+            if (!plan.useRoadRoutes) cancelRouteFetches();
             commitPlan({ rerender: true });
             if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
           },
@@ -1070,6 +1348,27 @@ export function mountStudio(root) {
     sidebarScroll.replaceChildren(activeTab === 'trips' ? renderTripsTab() : renderStyleTab());
   }
 
+  function onModalKeydown(ev) {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeSecurityModal();
+    }
+  }
+
+  function openSecurityModal() {
+    if (showSecurityModal) return;
+    showSecurityModal = true;
+    window.addEventListener('keydown', onModalKeydown);
+    renderModal();
+  }
+
+  function closeSecurityModal() {
+    if (!showSecurityModal) return;
+    showSecurityModal = false;
+    window.removeEventListener('keydown', onModalKeydown);
+    renderModal();
+  }
+
   function renderModal() {
     modalHost.replaceChildren();
     if (!showSecurityModal) return;
@@ -1078,8 +1377,7 @@ export function mountStudio(root) {
         className: 'modal-backdrop',
         onClick: (ev) => {
           if (ev.target === ev.currentTarget) {
-            showSecurityModal = false;
-            renderModal();
+            closeSecurityModal();
           }
         },
       }, [
@@ -1099,10 +1397,7 @@ export function mountStudio(root) {
               type: 'button',
               className: 'btn btn-primary',
               text: 'Got it',
-              onClick: () => {
-                showSecurityModal = false;
-                renderModal();
-              },
+              onClick: closeSecurityModal,
             }),
           ]),
         ]),
@@ -1110,16 +1405,37 @@ export function mountStudio(root) {
     );
   }
 
+  window.addEventListener('pagehide', (ev) => {
+    clearTimeout(toastTimer);
+    cancelRouteFetches();
+    cancelAllSearches();
+    if (!ev.persisted) {
+      window.removeEventListener('keydown', onModalKeydown);
+      engine.dispose();
+    }
+  });
+
   renderSidebar();
 
   engine
     .init(plan)
     .then(() => {
+      engineReady = true;
       loadingOverlay.style.display = 'none';
-      // Auto-fetch real road paths softly on initial load for ground legs
-      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
+      if (pendingPlanSync) {
+        flushPendingPlanSync();
+      }
+      const locked = Boolean(engine.exporting);
+      playBtn.disabled = locked;
+      restartBtn.disabled = locked;
+      scrubber.disabled = locked;
+      exportBtn.disabled = locked;
       // Show a dynamic mid-action preview frame on load so it immediately pops
-      engine.seek(Math.min(plan.durationSec * 0.28, plan.durationSec - 3.5));
+      if (!engine.exporting) {
+        engine.seek(Math.min(plan.durationSec * 0.28, plan.durationSec - 3.5));
+      }
+      // Auto-fetch real road paths softly on initial load for ground legs (never auto-fetch for shared #plan= hashes)
+      if (!loadedFromHash && plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
     })
     .catch((err) => {
       loadingOverlay.replaceChildren(

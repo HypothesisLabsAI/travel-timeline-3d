@@ -30,8 +30,21 @@ export function cleanColor(value, idx = 0) {
   return TRIP_PALETTE[idx % TRIP_PALETTE.length];
 }
 
+function toFiniteNumber(val) {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : NaN;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return NaN;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : NaN;
+  }
+  return NaN;
+}
+
 export function cleanCoord(val, min, max, fallback = 0) {
-  const n = Number(val);
+  const n = toFiniteNumber(val);
   if (!Number.isFinite(n)) return fallback;
   return Number(Math.max(min, Math.min(max, n)).toFixed(5));
 }
@@ -52,40 +65,48 @@ export function cleanMonument(value) {
 
 function cleanRoutePts(pts) {
   if (!Array.isArray(pts) || pts.length < 2) return null;
+  const maxPts = LIMITS.MAX_ROUTE_PTS;
+  const count = Math.min(pts.length, maxPts);
   const out = [];
-  const step = Math.max(1, Math.ceil(pts.length / LIMITS.MAX_ROUTE_PTS));
-  for (let i = 0; i < pts.length; i += step) {
-    const p = pts[i];
+  for (let i = 0; i < count; i++) {
+    const idx = count === 1 ? 0 : Math.round((i * (pts.length - 1)) / (count - 1));
+    const p = pts[idx];
     if (!Array.isArray(p) || p.length < 2) continue;
-    const lon = Number(p[0]);
-    const lat = Number(p[1]);
+    const lon = toFiniteNumber(p[0]);
+    const lat = toFiniteNumber(p[1]);
     if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
     if (lon < -180 || lon > 180 || lat < -85 || lat > 85) continue;
     out.push([Number(lon.toFixed(5)), Number(lat.toFixed(5))]);
   }
-  const last = pts[pts.length - 1];
-  if (Array.isArray(last) && last.length >= 2) {
-    const lon = Number(last[0]);
-    const lat = Number(last[1]);
-    if (Number.isFinite(lon) && Number.isFinite(lat) && lon >= -180 && lon <= 180 && lat >= -85 && lat <= 85) {
-      const prev = out[out.length - 1];
-      if (!prev || prev[0] !== Number(lon.toFixed(5)) || prev[1] !== Number(lat.toFixed(5))) {
-        out.push([Number(lon.toFixed(5)), Number(lat.toFixed(5))]);
-      }
-    }
-  }
   return out.length >= 2 ? out : null;
+}
+
+function makeUniqueId(rawId, fallbackPrefix, seenSet) {
+  let id = cleanId(rawId, fallbackPrefix);
+  if (seenSet.has(id)) {
+    const base = id.slice(0, 28);
+    let n = 2;
+    do {
+      id = `${base}_${n}`;
+      n += 1;
+    } while (seenSet.has(id));
+  }
+  seenSet.add(id);
+  return id;
 }
 
 export function validatePlan(raw) {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Plan must be a valid JSON object.');
   }
+  if (typeof raw.version === 'number' && raw.version > 2) {
+    throw new Error(`Unsupported plan schema version (${raw.version}).`);
+  }
 
-  const yearNum = Math.round(Number(raw.year));
+  const yearNum = Math.round(toFiniteNumber(raw.year));
   const year = Number.isFinite(yearNum) && yearNum >= 1950 && yearNum <= 2100 ? yearNum : new Date().getFullYear();
 
-  const durNum = Number(raw.durationSec);
+  const durNum = toFiniteNumber(raw.durationSec);
   const durationSec = Number.isFinite(durNum)
     ? Math.max(LIMITS.MIN_DURATION_SEC, Math.min(LIMITS.MAX_DURATION_SEC, Math.round(durNum)))
     : LIMITS.DEFAULT_DURATION_SEC;
@@ -94,12 +115,12 @@ export function validatePlan(raw) {
   const eyebrow = cleanText(raw.eyebrow, LIMITS.MAX_TITLE_LEN, `MY ${year}, IN MOTION`);
   const useRoadRoutes = raw.useRoadRoutes !== false;
   const showMonuments = raw.showMonuments !== false;
-  const vehicleScaleRaw = Number(raw.vehicleScale);
+  const vehicleScaleRaw = toFiniteNumber(raw.vehicleScale);
   const vehicleScale = Number.isFinite(vehicleScaleRaw)
     ? Math.max(0.6, Math.min(1.6, Number(vehicleScaleRaw.toFixed(2))))
     : 1.05;
 
-  const lineThicknessRaw = Number(raw.lineThickness);
+  const lineThicknessRaw = toFiniteNumber(raw.lineThickness);
   const lineThickness = Number.isFinite(lineThicknessRaw)
     ? Math.max(0.5, Math.min(2.2, Number(lineThicknessRaw.toFixed(2))))
     : 1.0;
@@ -117,24 +138,28 @@ export function validatePlan(raw) {
   const ambientMood = raw.ambientMood !== false;
 
   const rawTrips = Array.isArray(raw.trips) ? raw.trips.slice(0, LIMITS.MAX_TRIPS) : [];
+  const seenTripIds = new Set();
+  const seenStopIds = new Set();
   let legCounter = 0;
 
   const trips = rawTrips.map((t, ti) => {
-    const monthNum = Math.round(Number(t?.monthIdx));
+    const monthNum = Math.round(toFiniteNumber(t?.monthIdx));
     const monthIdx = Number.isFinite(monthNum) && monthNum >= 0 && monthNum <= 11 ? monthNum : Math.min(11, ti * 2);
     const rawStops = Array.isArray(t?.stops) ? t.stops.slice(0, LIMITS.MAX_STOPS_PER_TRIP) : [];
     const lineStyle = typeof t?.lineStyle === 'string' && ALLOWED_LINE_OVERRIDES.has(t.lineStyle) ? t.lineStyle : '';
 
-    const stops = rawStops.map((s, si) => {
-      const hasLeg = si > 0 && legCounter < LIMITS.MAX_TOTAL_LEGS;
-      if (hasLeg) legCounter += 1;
-      const mode = si === 0 ? 'car' : cleanMode(s?.mode);
-      const pts = si === 0 || mode === 'flight' ? null : cleanRoutePts(s?.routePts);
-      const distNum = Number(s?.distanceKm);
+    const stops = [];
+    for (let si = 0; si < rawStops.length; si++) {
+      if (stops.length > 0 && legCounter >= LIMITS.MAX_TOTAL_LEGS) break;
+      if (stops.length > 0) legCounter += 1;
+      const s = rawStops[si];
+      const mode = stops.length === 0 ? 'car' : cleanMode(s?.mode);
+      const pts = stops.length === 0 || mode === 'flight' ? null : cleanRoutePts(s?.routePts);
+      const distNum = toFiniteNumber(s?.distanceKm);
       const distanceKm = Number.isFinite(distNum) && distNum >= 0 && distNum <= 45000 ? Number(distNum.toFixed(1)) : null;
 
-      return {
-        id: cleanId(s?.id, 'stop'),
+      stops.push({
+        id: makeUniqueId(s?.id, 'stop', seenStopIds),
         label: cleanText(s?.label, LIMITS.MAX_LABEL_LEN, `Stop ${si + 1}`),
         lat: cleanCoord(s?.lat, -85, 85, 0),
         lon: cleanCoord(s?.lon, -180, 180, 0),
@@ -143,11 +168,11 @@ export function validatePlan(raw) {
         mode,
         routePts: pts,
         distanceKm,
-      };
-    });
+      });
+    }
 
     return {
-      id: cleanId(t?.id, 'trip'),
+      id: makeUniqueId(t?.id, 'trip', seenTripIds),
       name: cleanText(t?.name, LIMITS.MAX_TRIP_NAME_LEN, `TRIP ${String(ti + 1).padStart(2, '0')}`),
       monthIdx,
       color: cleanColor(t?.color, ti),
@@ -189,7 +214,8 @@ export function computePlanStats(plan) {
   const countrySet = new Set();
   const modeSet = new Set();
 
-  for (const trip of plan.trips) {
+  const activeTrips = plan.trips.filter((t) => t.stops.length >= 2);
+  for (const trip of activeTrips) {
     trip.stops.forEach((s, i) => {
       placeSet.add(`${s.label.toLowerCase()}|${s.lat.toFixed(2)}|${s.lon.toFixed(2)}`);
       if (s.country && s.country !== 'UN') countrySet.add(s.country);
@@ -207,8 +233,8 @@ export function computePlanStats(plan) {
     totalKm: Math.round(totalKm),
     totalLegs,
     totalPlaces: placeSet.size,
-    totalTrips: plan.trips.filter((t) => t.stops.length >= 2).length,
-    totalCountries: Math.max(1, countrySet.size),
+    totalTrips: activeTrips.length,
+    totalCountries: countrySet.size,
     totalModes: modeSet.size,
   };
 }
@@ -241,7 +267,13 @@ export function encodePlanToHash(plan) {
       c: trip.color,
       ls: trip.lineStyle || '',
       st: trip.stops.map((stop, idx) => {
-        const row = [stop.label, stop.lat, stop.lon, stop.country, stop.monument || ''];
+        const row = [
+          stop.label,
+          Number(stop.lat.toFixed(4)),
+          Number(stop.lon.toFixed(4)),
+          stop.country,
+          stop.monument || '',
+        ];
         if (idx > 0) row.push(stop.mode);
         return row;
       }),
@@ -269,8 +301,12 @@ export function decodePlanFromHash(hashStr) {
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const parsed = JSON.parse(new TextDecoder().decode(bytes));
     if (!parsed || !Array.isArray(parsed.trips)) return null;
+    if (typeof parsed.v === 'number' && parsed.v > 2) {
+      throw new Error(`Unsupported plan schema version (${parsed.v}).`);
+    }
     const fx = typeof parsed.fx === 'string' ? parsed.fx : '1111111';
     const expanded = {
+      version: parsed.v,
       eyebrow: parsed.e,
       title: parsed.t,
       year: parsed.y,
@@ -287,13 +323,13 @@ export function decodePlanFromHash(hashStr) {
       showModeLegend: fx[4] !== '0',
       outroReplayWave: fx[5] !== '0',
       ambientMood: fx[6] !== '0',
-      trips: parsed.trips.map((tr) => ({
+      trips: parsed.trips.slice(0, LIMITS.MAX_TRIPS).map((tr) => ({
         name: tr?.n,
         monthIdx: tr?.mi,
         color: tr?.c,
         lineStyle: tr?.ls || '',
         stops: Array.isArray(tr?.st)
-          ? tr.st.map((row, idx) => ({
+          ? tr.st.slice(0, LIMITS.MAX_STOPS_PER_TRIP).map((row, idx) => ({
               label: row?.[0],
               lat: row?.[1],
               lon: row?.[2],

@@ -8,7 +8,8 @@ export function haversineKm(lat1, lon1, lat2, lon2) {
   const a =
     Math.sin(dLat / 2) ** 2 +
     Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const ac = Math.max(0, Math.min(1, a));
+  return R * 2 * Math.atan2(Math.sqrt(ac), Math.sqrt(1 - ac));
 }
 
 export function llToUnit(lon, lat) {
@@ -29,6 +30,11 @@ export function slerpUnit(u0, u1, t) {
   const dot = Math.max(-1, Math.min(1, u0.dot(u1)));
   const omega = Math.acos(dot);
   if (omega < 1e-6) return u0.clone().lerp(u1, t).normalize();
+  if (Math.PI - omega < 1e-4) {
+    const ref = Math.abs(u0.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    const axis = new THREE.Vector3().crossVectors(u0, ref).normalize();
+    return u0.clone().applyAxisAngle(axis, t * omega).normalize();
+  }
   const s = Math.sin(omega);
   return u0
     .clone()
@@ -72,35 +78,87 @@ function cacheSet(map, key, value) {
   }
 }
 
-export async function searchPlaces(query) {
-  const q = String(query || '').trim().slice(0, 100);
+const REQUEST_TIMEOUT_MS = 10_000;
+
+function createRequestAbort(externalSignal, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const cleanup = () => {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup,
+  };
+}
+
+export async function searchPlaces(query, { signal } = {}) {
+  const q = String(query || '').trim().replace(/\s+/g, ' ').slice(0, 100);
   if (q.length < 2) return [];
   const cacheKey = q.toLowerCase();
   if (geocodeCache.has(cacheKey)) return geocodeCache.get(cacheKey);
 
-  const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
-    headers: { Accept: 'application/json' },
-  });
-  if (res.status === 429) {
-    throw new Error('Rate limit reached — please wait a few seconds.');
+  const req = createRequestAbort(signal, REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
+      headers: { Accept: 'application/json' },
+      signal: req.signal,
+    });
+    if (res.status === 429) {
+      throw new Error('Rate limit reached — please wait a few seconds.');
+    }
+    if (res.status === 403) {
+      throw new Error('Place search is restricted to this site.');
+    }
+    if (res.status === 400) {
+      throw new Error('Please enter a valid place name (2+ characters).');
+    }
+    if (!res.ok) {
+      throw new Error('Place search is temporarily unavailable.');
+    }
+    const data = await res.json();
+    const results = Array.isArray(data?.results) ? data.results : [];
+    cacheSet(geocodeCache, cacheKey, results);
+    return results;
+  } catch (err) {
+    if (req.isTimedOut() && !signal?.aborted) {
+      throw new Error('Place search timed out — please try again.');
+    }
+    throw err;
+  } finally {
+    req.cleanup();
   }
-  if (res.status === 403) {
-    throw new Error('Place search is restricted to this site.');
-  }
-  if (res.status === 400) {
-    throw new Error('Please enter a valid place name (2+ characters).');
-  }
-  if (!res.ok) {
-    throw new Error('Place search is temporarily unavailable.');
-  }
-  const data = await res.json();
-  const results = Array.isArray(data?.results) ? data.results : [];
-  cacheSet(geocodeCache, cacheKey, results);
-  return results;
 }
 
-export async function fetchRoadRoute(fromStop, toStop) {
-  const key = `${fromStop.lon.toFixed(3)},${fromStop.lat.toFixed(3)}->${toStop.lon.toFixed(3)},${toStop.lat.toFixed(3)}`;
+export async function fetchRoadRoute(fromStop, toStop, { signal } = {}) {
+  const fromLat = fromStop.lat.toFixed(4);
+  const fromLon = fromStop.lon.toFixed(4);
+  const toLat = toStop.lat.toFixed(4);
+  const toLon = toStop.lon.toFixed(4);
+  const key = `${fromLon},${fromLat}->${toLon},${toLat}`;
   if (routeCache.has(key)) return routeCache.get(key);
 
   const straightKm = haversineKm(fromStop.lat, fromStop.lon, toStop.lat, toStop.lon);
@@ -109,30 +167,69 @@ export async function fetchRoadRoute(fromStop, toStop) {
     return { distanceKm: Number(straightKm.toFixed(1)), pts: null };
   }
 
+  const req = createRequestAbort(signal, REQUEST_TIMEOUT_MS);
   try {
     const qs = new URLSearchParams({
-      fromLat: String(fromStop.lat),
-      fromLon: String(fromStop.lon),
-      toLat: String(toStop.lat),
-      toLon: String(toStop.lon),
+      fromLat,
+      fromLon,
+      toLat,
+      toLon,
     });
-    const res = await fetch(`/api/route?${qs.toString()}`, { headers: { Accept: 'application/json' } });
-    if (res.status === 429 || res.status === 403 || res.status === 400) {
-      return { distanceKm: Number((straightKm * 1.18).toFixed(1)), pts: null };
+    const res = await fetch(`/api/route?${qs.toString()}`, {
+      headers: { Accept: 'application/json' },
+      signal: req.signal,
+    });
+    if (res.status === 429 || res.status === 403) {
+      return {
+        distanceKm: Number((straightKm * 1.18).toFixed(1)),
+        pts: null,
+        status: res.status,
+        rateLimited: res.status === 429,
+        forbidden: res.status === 403,
+      };
+    }
+    if (res.status === 400) {
+      return { distanceKm: Number((straightKm * 1.18).toFixed(1)), pts: null, status: 400 };
     }
     if (res.ok) {
       const data = await res.json();
-      if (Array.isArray(data?.pts) && data.pts.length >= 2) {
+      const validPts = Array.isArray(data?.pts)
+        ? data.pts
+            .filter(
+              (pt) =>
+                Array.isArray(pt) &&
+                pt.length >= 2 &&
+                typeof pt[0] === 'number' &&
+                typeof pt[1] === 'number' &&
+                Number.isFinite(pt[0]) &&
+                Number.isFinite(pt[1]) &&
+                pt[0] >= -180 &&
+                pt[0] <= 180 &&
+                pt[1] >= -85 &&
+                pt[1] <= 85
+            )
+            .map(([lon, lat]) => [lon, lat])
+        : [];
+      if (validPts.length >= 2) {
+        const rawDist = data.distanceKm;
         const result = {
-          distanceKm: Number.isFinite(Number(data.distanceKm)) ? Number(data.distanceKm) : Number((straightKm * 1.18).toFixed(1)),
-          pts: data.pts,
+          distanceKm:
+            typeof rawDist === 'number' && Number.isFinite(rawDist) && rawDist > 0
+              ? rawDist
+              : Number((straightKm * 1.18).toFixed(1)),
+          pts: validPts,
         };
         cacheSet(routeCache, key, result);
         return result;
       }
     }
-  } catch {
+  } catch (err) {
+    if (signal?.aborted) {
+      throw err;
+    }
     // Fall through to curved geodesic fallback
+  } finally {
+    req.cleanup();
   }
 
   return { distanceKm: Number((straightKm * 1.18).toFixed(1)), pts: null };

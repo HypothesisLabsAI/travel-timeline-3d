@@ -51,25 +51,55 @@ function legWeight(distKm) {
   return base;
 }
 
-function disposeGroup(group) {
-  if (!group) return;
-  group.traverse((obj) => {
-    if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+function disposeMaterial(mat, disposed = new Set()) {
+  if (!mat || disposed.has(mat)) return;
+  disposed.add(mat);
+  for (const prop of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'alphaMap']) {
+    const tex = mat[prop];
+    if (tex && !disposed.has(tex) && typeof tex.dispose === 'function') {
+      disposed.add(tex);
+      tex.dispose();
+    }
+  }
+  if (mat.uniforms) {
+    for (const key of Object.keys(mat.uniforms)) {
+      const val = mat.uniforms[key]?.value;
+      if (val && val.isTexture && !disposed.has(val) && typeof val.dispose === 'function') {
+        disposed.add(val);
+        val.dispose();
+      }
+    }
+  }
+  if (typeof mat.dispose === 'function') {
+    mat.dispose();
+  }
+}
+
+function disposeObject3D(root, disposed = new Set()) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (obj.geometry && !disposed.has(obj.geometry) && typeof obj.geometry.dispose === 'function') {
+      disposed.add(obj.geometry);
       obj.geometry.dispose();
     }
     if (obj.material) {
       if (Array.isArray(obj.material)) {
-        obj.material.forEach((m) => m?.dispose?.());
-      } else if (typeof obj.material.dispose === 'function') {
-        obj.material.dispose();
+        obj.material.forEach((m) => disposeMaterial(m, disposed));
+      } else {
+        disposeMaterial(obj.material, disposed);
       }
     }
   });
+}
+
+function disposeGroup(group) {
+  if (!group) return;
+  disposeObject3D(group);
   group.clear();
 }
 
 function resolveLineStyleId(plan, trip, tripIdx, mode) {
-  if (trip.lineStyle && trip.lineStyle in LINE_STYLE_TO_ID) {
+  if (trip.lineStyle && Object.hasOwn(LINE_STYLE_TO_ID, trip.lineStyle)) {
     return LINE_STYLE_TO_ID[trip.lineStyle];
   }
   const globalMode = plan.lineStyleMode || 'by_mode';
@@ -251,7 +281,8 @@ export class GlobeReelEngine {
     this.scene.add(rimLight);
 
     // Persistent space & atmosphere layers
-    this.scene.add(createStars());
+    this.starsMesh = createStars();
+    this.scene.add(this.starsMesh);
     this.atmoMesh = createAtmosphere(GLOBE_R);
     this.scene.add(this.atmoMesh);
     this.cloudMesh = createClouds(GLOBE_R);
@@ -282,16 +313,47 @@ export class GlobeReelEngine {
     this.planeShadow.visible = false;
     this.scene.add(this.planeShadow);
 
+    // Persistent globe & border layers populated in init()
+    this.earthMesh = null;
+    this.earthMat = null;
+    this.dayTex = null;
+    this.nightTex = null;
+    this.borderGroup = new THREE.Group();
+    this.scene.add(this.borderGroup);
+    this.borderMat = null;
+
     // Dynamic group cleared on every plan update
     this.dynamicGroup = new THREE.Group();
     this.scene.add(this.dynamicGroup);
-    this.earthMat = null;
+
+    // Lifecycle & WebGL context loss handling
+    this._disposed = false;
+    this._contextLost = false;
+    this._onContextLost = (e) => {
+      e.preventDefault();
+      this._contextLost = true;
+      this.pause();
+      if (this.exporting) {
+        this.exportCancel = true;
+      }
+      this.onStateChange({ playing: false, exporting: this.exporting, contextLost: true });
+    };
+    this._onContextRestored = () => {
+      this._contextLost = false;
+      this.onStateChange({ playing: false, exporting: this.exporting, contextLost: false });
+      if (this.ready && this.plan && !this._disposed) {
+        this.renderAt(this.currentTime);
+      }
+    };
+    this.glCanvas.addEventListener('webglcontextlost', this._onContextLost, false);
+    this.glCanvas.addEventListener('webglcontextrestored', this._onContextRestored, false);
   }
 
   async init(initialPlan) {
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
+    if (this._disposed) return;
 
     const [bordersRes, dayTex, nightTex, topoImg] = await Promise.all([
       fetch('/data/borders_slim.json').then((r) => (r.ok ? r.json() : [])).catch(() => []),
@@ -305,35 +367,49 @@ export class GlobeReelEngine {
       }),
     ]);
 
+    if (this._disposed) {
+      dayTex.dispose();
+      nightTex.dispose();
+      return;
+    }
+
     dayTex.colorSpace = THREE.SRGBColorSpace;
     nightTex.colorSpace = THREE.SRGBColorSpace;
     dayTex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    this.dayTex = dayTex;
+    this.nightTex = nightTex;
 
     // Terrain displacement mesh from earth_topo.png
     const tc = document.createElement('canvas');
     tc.width = topoImg.width;
     tc.height = topoImg.height;
     const tx = tc.getContext('2d');
-    tx.drawImage(topoImg, 0, 0);
-    const tpx = tx.getImageData(0, 0, tc.width, tc.height).data;
+    const hasTopo = tc.width > 0 && tc.height > 0 && Boolean(tx);
+    let tpx = null;
+    if (hasTopo) {
+      tx.drawImage(topoImg, 0, 0);
+      tpx = tx.getImageData(0, 0, tc.width, tc.height).data;
+    }
 
     const sGeo = new THREE.SphereGeometry(GLOBE_R, 180, 96);
-    const sPos = sGeo.attributes.position;
-    const sUv = sGeo.attributes.uv;
-    for (let i = 0; i < sPos.count; i++) {
-      const u = sUv.getX(i);
-      const v = 1.0 - sUv.getY(i);
-      const ix = Math.min(tc.width - 1, Math.floor(u * tc.width));
-      const iy = Math.min(tc.height - 1, Math.floor(v * tc.height));
-      const hVal = tpx[(iy * tc.width + ix) * 4] / 255.0;
-      const rr = GLOBE_R + hVal * 1.05;
-      const vx = sPos.getX(i);
-      const vy = sPos.getY(i);
-      const vz = sPos.getZ(i);
-      const len = Math.hypot(vx, vy, vz) || 1;
-      sPos.setXYZ(i, (vx / len) * rr, (vy / len) * rr, (vz / len) * rr);
+    if (tpx) {
+      const sPos = sGeo.attributes.position;
+      const sUv = sGeo.attributes.uv;
+      for (let i = 0; i < sPos.count; i++) {
+        const u = sUv.getX(i);
+        const v = 1.0 - sUv.getY(i);
+        const ix = Math.max(0, Math.min(tc.width - 1, Math.floor(u * tc.width)));
+        const iy = Math.max(0, Math.min(tc.height - 1, Math.floor(v * tc.height)));
+        const hVal = tpx[(iy * tc.width + ix) * 4] / 255.0;
+        const rr = GLOBE_R + hVal * 1.05;
+        const vx = sPos.getX(i);
+        const vy = sPos.getY(i);
+        const vz = sPos.getZ(i);
+        const len = Math.hypot(vx, vy, vz) || 1;
+        sPos.setXYZ(i, (vx / len) * rr, (vy / len) * rr, (vz / len) * rr);
+      }
+      sGeo.computeVertexNormals();
     }
-    sGeo.computeVertexNormals();
 
     this.earthMat = new THREE.ShaderMaterial({
       uniforms: {
@@ -369,14 +445,15 @@ export class GlobeReelEngine {
         }
       `,
     });
-    this.scene.add(new THREE.Mesh(sGeo, this.earthMat));
+    this.earthMesh = new THREE.Mesh(sGeo, this.earthMat);
+    this.scene.add(this.earthMesh);
 
     if (Array.isArray(bordersRes)) {
-      const bMat = new THREE.LineBasicMaterial({ color: '#dbeafe', transparent: true, opacity: 0.26 });
+      this.borderMat = new THREE.LineBasicMaterial({ color: '#dbeafe', transparent: true, opacity: 0.26 });
       for (const seg of bordersRes) {
         if (!Array.isArray(seg) || seg.length < 2) continue;
         const bp = seg.map((p) => llToVec(p[0], p[1], GLOBE_R + 0.1));
-        this.scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(bp), bMat));
+        this.borderGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(bp), this.borderMat));
       }
     }
 
@@ -385,7 +462,7 @@ export class GlobeReelEngine {
   }
 
   setPlan(plan, { resetTime = false } = {}) {
-    if (!this.ready || !plan) return;
+    if (!this.ready || !plan || this.exporting || this._disposed) return;
     this.plan = plan;
     this.stats = computePlanStats(plan);
     this.duration = plan.durationSec;
@@ -424,12 +501,14 @@ export class GlobeReelEngine {
       }
     });
 
-    const centroidUnit = allUnits.length
-      ? allUnits.reduce((acc, u) => acc.add(u), new THREE.Vector3()).normalize()
+    const centroidSum = allUnits.reduce((acc, u) => acc.add(u), new THREE.Vector3());
+    const centroidUnit = centroidSum.lengthSq() > 1e-8
+      ? centroidSum.normalize()
       : llToUnit(this.homeStop.lon, this.homeStop.lat);
 
     if (this.earthMat) {
-      this.sunDir.copy(centroidUnit.clone().add(new THREE.Vector3(0.25, 0.45, 0.25)).normalize());
+      const sunSum = centroidUnit.clone().add(new THREE.Vector3(0.25, 0.45, 0.25));
+      this.sunDir.copy(sunSum.lengthSq() > 1e-8 ? sunSum.normalize() : new THREE.Vector3(0, 1, 0));
       this.earthMat.uniforms.uSun.value.copy(this.sunDir);
     }
 
@@ -482,19 +561,47 @@ export class GlobeReelEngine {
 
       // Stable perpendicular direction across repeated pairs for metro-style corridor separation
       const [sA, sB] = fromKey <= toKey ? [uA, uB] : [uB, uA];
-      const midN = sA.clone().add(sB).normalize();
+      const midSum = sA.clone().add(sB);
+      let midN;
+      if (midSum.lengthSq() > 1e-8) {
+        midN = midSum.normalize();
+      } else {
+        // Antipodal fallback: pick an orthogonal unit axis to sA
+        const refAxis = Math.abs(sA.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+        midN = new THREE.Vector3().crossVectors(sA, refAxis).normalize();
+      }
       const perp = new THREE.Vector3().crossVectors(midN, sB.clone().sub(sA));
-      if (perp.lengthSq() > 1e-8) perp.normalize();
-      else perp.set(1, 0, 0);
+      if (perp.lengthSq() > 1e-8) {
+        perp.normalize();
+      } else {
+        const refAxis = Math.abs(midN.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+        perp.crossVectors(midN, refAxis).normalize();
+      }
       const laneAmp = isFlight ? laneIdx * 0.24 : laneIdx * 0.085;
+      const chordDist = uA.distanceTo(uB);
+      const dedupePoints = (pts, minDist = 1e-4) => {
+        const out = [];
+        for (const p of pts) {
+          if (!out.length || out[out.length - 1].distanceTo(p) >= minDist) {
+            out.push(p);
+          }
+        }
+        return out;
+      };
 
       let samplePos;
       let sampleGround;
       let sampleTan;
-      let curve;
+      let curve = null;
       const groundVecs = [];
 
-      if (isFlight) {
+      if (chordDist < 1e-4 && !(Array.isArray(m.to.routePts) && m.to.routePts.length >= 2)) {
+        const staticPos = uA.clone().multiplyScalar(GLOBE_R + (isFlight ? 0.14 : 0.16));
+        const staticGround = uA.clone().multiplyScalar(GLOBE_R + 0.12);
+        samplePos = () => staticPos.clone();
+        sampleGround = () => staticGround.clone();
+        sampleTan = () => perp.clone();
+      } else if (isFlight) {
         const arcH = Math.max(0.85, Math.min(9.5, m.distKm * 0.002 + 0.72));
         samplePos = (f) => {
           const cf = clamp01(f);
@@ -511,76 +618,118 @@ export class GlobeReelEngine {
         };
         sampleTan = (f) => {
           const eps = 0.015;
-          return samplePos(Math.min(1, f + eps)).sub(samplePos(Math.max(0, f - eps))).normalize();
+          const d = samplePos(Math.min(1, f + eps)).sub(samplePos(Math.max(0, f - eps)));
+          return d.lengthSq() > 1e-8 ? d.normalize() : perp.clone();
         };
-        const vecs = [];
+        const rawVecs = [];
         for (let i = 0; i <= 64; i++) {
           const f = i / 64;
-          vecs.push(samplePos(f));
+          rawVecs.push(samplePos(f));
           groundVecs.push(sampleGround(f));
         }
-        curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
+        const vecs = dedupePoints(rawVecs);
+        if (vecs.length >= 2) {
+          curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
+        }
       } else if (Array.isArray(m.to.routePts) && m.to.routePts.length >= 2) {
         const raw = m.to.routePts;
-        const vecs = raw.map((p, idx) => {
+        const rawVecs = raw.map((p, idx) => {
           const f = raw.length > 1 ? idx / (raw.length - 1) : 0;
           const v = llToVec(p[0], p[1], GLOBE_R + 0.16);
           if (laneAmp !== 0) v.addScaledVector(perp, laneAmp * Math.sin(Math.PI * f));
           return v;
         });
-        curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
-        samplePos = (f) => curve.getPointAt(clamp01(f));
-        sampleGround = (f) => {
-          const p = curve.getPointAt(clamp01(f));
-          return p.clone().normalize().multiplyScalar(p.length() - 0.02);
-        };
-        sampleTan = (f) => {
-          const eps = 0.025;
-          const p0 = curve.getPointAt(clamp01(f - eps));
-          const p1 = curve.getPointAt(clamp01(f + eps));
-          const d = p1.clone().sub(p0);
-          return d.lengthSq() > 1e-8 ? d.normalize() : curve.getTangentAt(clamp01(f)).normalize();
-        };
+        const vecs = dedupePoints(rawVecs);
+        if (vecs.length >= 2) {
+          curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
+          samplePos = (f) => curve.getPointAt(clamp01(f));
+          sampleGround = (f) => {
+            const p = curve.getPointAt(clamp01(f));
+            const pl = p.length();
+            return pl > 1e-8
+              ? p.clone().multiplyScalar((pl - 0.02) / pl)
+              : uA.clone().multiplyScalar(GLOBE_R + 0.14);
+          };
+          sampleTan = (f) => {
+            const eps = 0.025;
+            const p0 = curve.getPointAt(clamp01(f - eps));
+            const p1 = curve.getPointAt(clamp01(f + eps));
+            const d = p1.clone().sub(p0);
+            if (d.lengthSq() > 1e-8) return d.normalize();
+            const tan = curve.getTangentAt(clamp01(f));
+            return tan.lengthSq() > 1e-8 ? tan.normalize() : perp.clone();
+          };
+        } else {
+          const staticPos = vecs[0] || uA.clone().multiplyScalar(GLOBE_R + 0.16);
+          const staticGround = staticPos.clone().normalize().multiplyScalar(Math.max(0.1, staticPos.length() - 0.02));
+          samplePos = () => staticPos.clone();
+          sampleGround = () => staticGround.clone();
+          sampleTan = () => perp.clone();
+        }
       } else {
-        const vecs = [];
+        const rawVecs = [];
         for (let i = 0; i <= 40; i++) {
           const f = i / 40;
           const v = slerpUnit(uA, uB, f).multiplyScalar(GLOBE_R + 0.16);
           if (laneAmp !== 0) v.addScaledVector(perp, laneAmp * Math.sin(Math.PI * f));
-          vecs.push(v);
+          rawVecs.push(v);
         }
-        curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
-        samplePos = (f) => curve.getPointAt(clamp01(f));
-        sampleGround = (f) => {
-          const p = curve.getPointAt(clamp01(f));
-          return p.clone().normalize().multiplyScalar(p.length() - 0.02);
-        };
-        sampleTan = (f) => curve.getTangentAt(clamp01(f)).normalize();
+        const vecs = dedupePoints(rawVecs);
+        if (vecs.length >= 2) {
+          curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal');
+          samplePos = (f) => curve.getPointAt(clamp01(f));
+          sampleGround = (f) => {
+            const p = curve.getPointAt(clamp01(f));
+            const pl = p.length();
+            return pl > 1e-8
+              ? p.clone().multiplyScalar((pl - 0.02) / pl)
+              : uA.clone().multiplyScalar(GLOBE_R + 0.14);
+          };
+          sampleTan = (f) => {
+            const tan = curve.getTangentAt(clamp01(f));
+            return tan.lengthSq() > 1e-8 ? tan.normalize() : perp.clone();
+          };
+        } else {
+          const staticPos = uA.clone().multiplyScalar(GLOBE_R + 0.16);
+          const staticGround = uA.clone().multiplyScalar(GLOBE_R + 0.14);
+          samplePos = () => staticPos.clone();
+          sampleGround = () => staticGround.clone();
+          sampleTan = () => perp.clone();
+        }
       }
 
-      const length = curve.getLength();
+      const rawLength = curve ? curve.getLength() : 0;
+      const hasValidCurve = Boolean(curve && Number.isFinite(rawLength) && rawLength >= 1e-4);
+      const length = hasValidCurve ? rawLength : 0;
       const segs = Math.max(96, Math.min(340, Math.round(length * 28)));
       const styleId = resolveLineStyleId(plan, m.trip, m.tripIdx, m.mode);
 
-      const tubeGeo = new THREE.TubeGeometry(curve, segs, isFlight ? flightR : groundR, 6, false);
-      const tubeMat = createRouteShaderMaterial(m.trip.color, styleId, length);
-      const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-      this.dynamicGroup.add(tubeMesh);
-
-      const glowGeo = new THREE.TubeGeometry(curve, segs, (isFlight ? flightR : groundR) * 1.75, 6, false);
-      const glowMat = createGlowHaloMaterial(m.trip.color);
-      const glowMesh = new THREE.Mesh(glowGeo, glowMat);
-      this.dynamicGroup.add(glowMesh);
-
+      let tubeMat = null;
+      let tubeMesh = null;
+      let glowMat = null;
+      let glowMesh = null;
       let shadowLine = null;
-      if (isFlight) {
-        const sGeo = new THREE.BufferGeometry().setFromPoints(groundVecs);
-        shadowLine = new THREE.Line(
-          sGeo,
-          new THREE.LineBasicMaterial({ color: m.trip.color, transparent: true, opacity: 0.22 })
-        );
-        shadowLine.geometry.setDrawRange(0, 0);
-        this.dynamicGroup.add(shadowLine);
+
+      if (hasValidCurve) {
+        const tubeGeo = new THREE.TubeGeometry(curve, segs, isFlight ? flightR : groundR, 6, false);
+        tubeMat = createRouteShaderMaterial(m.trip.color, styleId, length);
+        tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
+        this.dynamicGroup.add(tubeMesh);
+
+        const glowGeo = new THREE.TubeGeometry(curve, segs, (isFlight ? flightR : groundR) * 1.75, 6, false);
+        glowMat = createGlowHaloMaterial(m.trip.color);
+        glowMesh = new THREE.Mesh(glowGeo, glowMat);
+        this.dynamicGroup.add(glowMesh);
+
+        if (isFlight && groundVecs.length >= 2) {
+          const sGeo = new THREE.BufferGeometry().setFromPoints(groundVecs);
+          shadowLine = new THREE.Line(
+            sGeo,
+            new THREE.LineBasicMaterial({ color: m.trip.color, transparent: true, opacity: 0.22 })
+          );
+          shadowLine.geometry.setDrawRange(0, 0);
+          this.dynamicGroup.add(shadowLine);
+        }
       }
 
       const startKm = cumKm;
@@ -849,11 +998,13 @@ export class GlobeReelEngine {
     this.bigPlane.visible = false;
     this.planeShadow.visible = false;
 
-    if (!activeLeg || activeFrac <= 0.004 || activeFrac >= 0.996) return;
+    if (!activeLeg || activeLeg.length < 1e-4 || activeFrac <= 0.004 || activeFrac >= 0.996) return;
     const env = Math.min(1, activeFrac / 0.09) * Math.min(1, (1 - activeFrac) / 0.09);
     const pos = activeLeg.samplePos(activeFrac);
+    if (pos.lengthSq() < 1e-8) return;
     const up = pos.clone().normalize();
     const fwd = activeLeg.sampleTan(activeFrac);
+    if (fwd.lengthSq() < 1e-8) return;
     const userScale = this.plan?.vehicleScale || 1.05;
     const gOffset = (this.activeGroundR || TUBE_R_GROUND) + 0.008;
 
@@ -1092,9 +1243,12 @@ export class GlobeReelEngine {
       ctx.save();
       ctx.font = `700 22px ${fontFamily}`;
       const cc = s.country && s.country !== 'UN' ? s.country : '•';
-      const tw = ctx.measureText(s.label).width;
+      const maxBadgeW = STAGE_W - 48;
       const badgeW = 36;
-      const pw = tw + badgeW + 26;
+      const labelPad = 26;
+      const maxLabelW = Math.max(0, maxBadgeW - badgeW - labelPad);
+      const tw = Math.min(maxLabelW, ctx.measureText(s.label).width);
+      const pw = Math.min(maxBadgeW, tw + badgeW + labelPad);
       const ph = 40;
       const px = Math.max(24, Math.min(STAGE_W - pw - 24, sx - pw / 2));
       const py = sy - ph - 14;
@@ -1122,12 +1276,12 @@ export class GlobeReelEngine {
       ctx.fillStyle = !isOutro && activeLeg && key === activeLeg.toKey ? '#02050c' : '#e0f2fe';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(cc, px + 23, py + 20.5);
+      ctx.fillText(cc, px + 23, py + 20.5, 26);
 
       ctx.font = `700 22px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.textAlign = 'left';
-      ctx.fillText(s.label, px + badgeW + 12, py + ph / 2 + 1);
+      ctx.fillText(s.label, px + badgeW + 12, py + ph / 2 + 1, Math.max(0, pw - badgeW - labelPad));
 
       if (!isOutro && activeLeg && key === activeLeg.toKey && activeFrac > 0.64) {
         ctx.globalAlpha = easeOutCubic(clamp01((activeFrac - 0.64) / 0.16));
@@ -1136,7 +1290,7 @@ export class GlobeReelEngine {
         ctx.textAlign = 'center';
         ctx.shadowColor = 'rgba(0,0,0,0.92)';
         ctx.shadowBlur = 12;
-        ctx.fillText(`+${Math.round(activeLeg.distanceKm).toLocaleString('en-US')} km`, px + pw / 2, py - 14);
+        ctx.fillText(`+${Math.round(activeLeg.distanceKm).toLocaleString('en-US')} km`, px + pw / 2, py - 14, STAGE_W - 80);
       }
       ctx.restore();
     }
@@ -1149,26 +1303,27 @@ export class GlobeReelEngine {
       ctx.textAlign = 'center';
       ctx.font = `800 24px ${fontFamily}`;
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 180);
+      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 180, STAGE_W - 80);
       ctx.font = `900 84px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.82)';
       ctx.shadowBlur = 24;
-      ctx.fillText(this.plan.title, STAGE_W / 2, 272);
+      ctx.fillText(this.plan.title, STAGE_W / 2, 272, STAGE_W - 80);
       ctx.shadowBlur = 0;
       ctx.font = `600 25px ${fontFamily}`;
       ctx.fillStyle = 'rgba(226,232,240,0.92)';
       ctx.fillText(
         `${this.stats.totalTrips} Trips  •  ${this.stats.totalPlaces} Places  •  ${this.stats.totalKm.toLocaleString('en-US')} km`,
         STAGE_W / 2,
-        326
+        326,
+        STAGE_W - 80
       );
       ctx.restore();
     }
 
     // Active centered hero header + optional From → To breadcrumb pill
-    if (t >= this.introDur - 0.2 && outroBlend < 0.99 && activeLeg) {
-      const hudA = easeOutCubic(clamp01((t - (this.introDur - 0.2)) / 0.35)) * (1 - outroBlend);
+    if (t >= this.introDur && outroBlend < 0.99 && activeLeg) {
+      const hudA = easeOutCubic(clamp01((t - this.introDur) / 0.35)) * (1 - outroBlend);
       const monthLabel = `${MONTHS_FULL[activeLeg.trip.monthIdx]} ${this.plan.year}`;
       const monName = this.plan.showMonuments && activeLeg.to.monument ? MONUMENT_NAMES[activeLeg.to.monument] : null;
       const showCrumb = this.plan.showRouteBreadcrumb !== false;
@@ -1179,13 +1334,13 @@ export class GlobeReelEngine {
 
       ctx.font = `800 22px ${fontFamily}`;
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 128);
+      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 128, STAGE_W - 80);
 
       ctx.font = `900 72px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.88)';
       ctx.shadowBlur = 24;
-      ctx.fillText(monthLabel, STAGE_W / 2, 210);
+      ctx.fillText(monthLabel, STAGE_W / 2, 210, STAGE_W - 80);
 
       ctx.shadowBlur = 0;
       const pillTxt = showCrumb
@@ -1221,7 +1376,7 @@ export class GlobeReelEngine {
         ctx.textBaseline = 'alphabetic';
         ctx.font = `700 17px ${fontFamily}`;
         ctx.fillStyle = 'rgba(203,213,225,0.86)';
-        ctx.fillText(subParts.join('  •  '), STAGE_W / 2, 308);
+        ctx.fillText(subParts.join('  •  '), STAGE_W / 2, 308, STAGE_W - 80);
       }
 
       ctx.textAlign = 'center';
@@ -1230,11 +1385,11 @@ export class GlobeReelEngine {
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.88)';
       ctx.shadowBlur = 24;
-      ctx.fillText(Math.round(currentKm).toLocaleString('en-US'), STAGE_W / 2, 1602);
+      ctx.fillText(Math.round(currentKm).toLocaleString('en-US'), STAGE_W / 2, 1602, STAGE_W - 80);
       ctx.shadowBlur = 0;
       ctx.font = `800 20px ${fontFamily}`;
       ctx.fillStyle = activeLeg.color;
-      ctx.fillText(`KILOMETRES · APPROX.  •  ${activeLeg.trip.name.toUpperCase()}`, STAGE_W / 2, 1640);
+      ctx.fillText(`KILOMETRES · APPROX.  •  ${activeLeg.trip.name.toUpperCase()}`, STAGE_W / 2, 1640, STAGE_W - 80);
       ctx.restore();
     }
 
@@ -1245,16 +1400,16 @@ export class GlobeReelEngine {
       ctx.textAlign = 'center';
       ctx.font = `800 24px ${fontFamily}`;
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 168);
+      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 168, STAGE_W - 80);
       ctx.font = `900 104px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.88)';
       ctx.shadowBlur = 26;
-      ctx.fillText(`${this.stats.totalKm.toLocaleString('en-US')} KM`, STAGE_W / 2, 272);
+      ctx.fillText(`${this.stats.totalKm.toLocaleString('en-US')} KM`, STAGE_W / 2, 272, STAGE_W - 80);
       ctx.shadowBlur = 12;
       ctx.font = `700 24px ${fontFamily}`;
       ctx.fillStyle = 'rgba(226,232,240,0.92)';
-      ctx.fillText(this.plan.title.toUpperCase(), STAGE_W / 2, 322);
+      ctx.fillText(this.plan.title.toUpperCase(), STAGE_W / 2, 322, STAGE_W - 80);
 
       if (this.plan.showModeLegend !== false && this.plan.lineStyleMode !== 'solid') {
         this._drawLegendChip(STAGE_W / 2, 1468, outroBlend * 0.94);
@@ -1294,10 +1449,11 @@ export class GlobeReelEngine {
     if (t >= Math.max(0.6, this.introDur - 0.4)) {
       const barAlpha = easeOutCubic(clamp01((t - Math.max(0.6, this.introDur - 0.4)) / 0.35));
       const activeMonthIdx = isOutro ? -1 : activeLeg ? activeLeg.trip.monthIdx : -1;
-      const waveMonthIdx =
+      const waveTrip =
         isOutro && outroPulseIdx >= 0 && outroPulseIdx < this.tripOrder.length
-          ? this.tripById.get(this.tripOrder[outroPulseIdx])?.monthIdx ?? -1
-          : -1;
+          ? this.tripById.get(this.tripOrder[outroPulseIdx]) || null
+          : null;
+      const waveMonthIdx = waveTrip ? waveTrip.monthIdx : -1;
 
       const activeTripProg = (() => {
         if (!activeLeg || isOutro) return 0;
@@ -1319,8 +1475,14 @@ export class GlobeReelEngine {
 
       MONTHS_SHORT.forEach((mLabel, mIdx) => {
         const sx = padX + mIdx * (segW + gap);
-        const tripColor = this.monthColors.get(mIdx) || null;
+        const fallbackColor = this.monthColors.get(mIdx) || null;
         const isActive = (!isOutro && mIdx === activeMonthIdx) || (isOutro && mIdx === waveMonthIdx);
+        const tripColor =
+          !isOutro && mIdx === activeMonthIdx && activeLeg
+            ? activeLeg.color
+            : isOutro && mIdx === waveMonthIdx && waveTrip
+              ? waveTrip.color
+              : fallbackColor;
         const isPast = isOutro ? Boolean(tripColor) : activeMonthIdx >= 0 && mIdx < activeMonthIdx;
 
         const h = isActive ? 14 : tripColor ? (isOutro || isPast ? 10 : 7) : 4;
@@ -1399,7 +1561,7 @@ export class GlobeReelEngine {
   }
 
   renderAt(t) {
-    if (!this.ready || !this.plan) return;
+    if (this._disposed || this._contextLost || !this.ready || !this.plan) return;
     const clampedT = Math.max(0, Math.min(this.duration, t));
     this.currentTime = clampedT;
 
@@ -1432,6 +1594,8 @@ export class GlobeReelEngine {
       const rel = clampedT - outroStartT - 0.15;
       if (rel >= 0 && rel < this.tripOrder.length * waveSlot) {
         outroPulseIdx = Math.floor(rel / waveSlot);
+      } else if (rel >= this.tripOrder.length * waveSlot) {
+        outroPulseIdx = this.tripOrder.length;
       }
     }
 
@@ -1481,15 +1645,19 @@ export class GlobeReelEngine {
         comet = useComet ? 1.0 : 0.0;
       }
 
-      leg.tubeMat.uniforms.uProgress.value = prog;
-      leg.tubeMat.uniforms.uTime.value = clampedT;
-      leg.tubeMat.uniforms.uOpacity.value = op;
-      leg.tubeMat.uniforms.uComet.value = comet;
-      leg.tubeMat.uniforms.uPulse.value = pulse;
+      if (leg.tubeMat) {
+        leg.tubeMat.uniforms.uProgress.value = prog;
+        leg.tubeMat.uniforms.uTime.value = clampedT;
+        leg.tubeMat.uniforms.uOpacity.value = op;
+        leg.tubeMat.uniforms.uComet.value = comet;
+        leg.tubeMat.uniforms.uPulse.value = pulse;
+      }
 
-      leg.glowMat.uniforms.uProgress.value = prog;
-      leg.glowMat.uniforms.uOpacity.value = prog > 0 ? op * 0.22 : 0.0;
-      leg.glowMat.uniforms.uPulse.value = pulse;
+      if (leg.glowMat) {
+        leg.glowMat.uniforms.uProgress.value = prog;
+        leg.glowMat.uniforms.uOpacity.value = prog > 0 ? op * 0.22 : 0.0;
+        leg.glowMat.uniforms.uPulse.value = pulse;
+      }
 
       if (leg.shadowLine) {
         leg.shadowLine.geometry.setDrawRange(0, Math.floor(leg.totalShadowVerts * prog));
@@ -1560,7 +1728,7 @@ export class GlobeReelEngine {
   }
 
   play() {
-    if (this.exporting || this.playing) return;
+    if (!this.ready || this._disposed || this._contextLost || this.exporting || this.playing) return;
     if (this.currentTime >= this.duration - 0.05) this.currentTime = 0;
     this.playing = true;
     this.lastFrameTs = performance.now();
@@ -1598,7 +1766,7 @@ export class GlobeReelEngine {
   }
 
   seek(t) {
-    if (this.exporting) return;
+    if (!this.ready || this._disposed || this._contextLost || this.exporting) return;
     this.renderAt(t);
     this.onTimeUpdate(this.currentTime, this.duration);
   }
@@ -1609,6 +1777,13 @@ export class GlobeReelEngine {
 
   async exportVideo(onProgress = () => {}) {
     if (this.exporting) return null;
+    if (!this.ready || this._disposed || this._contextLost) {
+      throw new Error(
+        this._contextLost
+          ? 'WebGL graphics context is lost. Please wait for recovery or reload the page.'
+          : '3D globe engine is not ready yet.'
+      );
+    }
     if (typeof MediaRecorder === 'undefined' || typeof this.hudCanvas.captureStream !== 'function') {
       throw new Error('Video recording is not supported in this browser. Try Chrome, Edge, or Safari.');
     }
@@ -1626,71 +1801,236 @@ export class GlobeReelEngine {
       'video/webm',
     ];
     const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
-    const stream = this.hudCanvas.captureStream(30);
-    const recorder = new MediaRecorder(
-      stream,
-      mimeType ? { mimeType, videoBitsPerSecond: 6_500_000 } : { videoBitsPerSecond: 6_500_000 }
-    );
+    let stream = null;
+    let recorder = null;
+    let exportRafId = null;
+    let doneTimeoutId = null;
+    let cancelled = false;
+    let failed = false;
+    let failedErr = null;
+    let settled = false;
+    let resolveDone = () => {};
+    let rejectDone = () => {};
 
-    const chunks = [];
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    const armDoneTimeout = (onTimeout) => {
+      if (settled || doneTimeoutId !== null) return;
+      doneTimeoutId = setTimeout(() => {
+        doneTimeoutId = null;
+        if (!settled) onTimeout();
+      }, 10_000);
     };
 
-    const donePromise = new Promise((resolve, reject) => {
-      recorder.onstop = () => {
-        if (this.exportCancel) {
-          resolve(null);
-          return;
-        }
-        const finalType = mimeType || 'video/webm';
-        const ext = finalType.includes('mp4') ? 'mp4' : 'webm';
-        resolve({ blob: new Blob(chunks, { type: finalType }), ext, mimeType: finalType });
-      };
-      recorder.onerror = (ev) => reject(ev.error || new Error('Recording failed.'));
-    });
-
-    this.renderAt(0);
-    recorder.start(100);
-    const startTs = performance.now();
-    const totalMs = this.duration * 1000;
-
     try {
+      stream = this.hudCanvas.captureStream(30);
+      recorder = new MediaRecorder(
+        stream,
+        mimeType ? { mimeType, videoBitsPerSecond: 6_500_000 } : { videoBitsPerSecond: 6_500_000 }
+      );
+
+      const chunks = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      const donePromise = new Promise((resolve, reject) => {
+        resolveDone = (val) => {
+          if (settled) return;
+          settled = true;
+          if (doneTimeoutId !== null) {
+            clearTimeout(doneTimeoutId);
+            doneTimeoutId = null;
+          }
+          resolve(val);
+        };
+        rejectDone = (err) => {
+          if (settled) return;
+          settled = true;
+          if (doneTimeoutId !== null) {
+            clearTimeout(doneTimeoutId);
+            doneTimeoutId = null;
+          }
+          reject(err);
+        };
+        recorder.onstop = () => {
+          if (failed) {
+            rejectDone(failedErr || new Error('Recording failed.'));
+            return;
+          }
+          if (cancelled || this.exportCancel) {
+            resolveDone(null);
+            return;
+          }
+          const finalType = mimeType || 'video/webm';
+          const ext = finalType.includes('mp4') ? 'mp4' : 'webm';
+          resolveDone({ blob: new Blob(chunks, { type: finalType }), ext, mimeType: finalType });
+        };
+        recorder.onerror = (ev) => {
+          failed = true;
+          failedErr = ev.error || new Error('Recording failed.');
+          rejectDone(failedErr);
+        };
+      });
+      // Prevent unhandled rejection if setup or rAF throws before awaiting donePromise
+      donePromise.catch(() => {});
+
+      this.renderAt(0);
+      recorder.start(100);
+      const startTs = performance.now();
+      const totalMs = this.duration * 1000;
+
       await new Promise((resolve) => {
         const step = (now) => {
-          if (this.exportCancel) {
+          if (this.exportCancel || this._contextLost || this._disposed) {
+            cancelled = true;
+            exportRafId = null;
             resolve();
             return;
           }
-          const elapsed = now - startTs;
-          const t = Math.min(this.duration, elapsed / 1000);
-          this.renderAt(t);
-          this.onTimeUpdate(t, this.duration);
-          onProgress(clamp01(elapsed / totalMs), t, this.duration);
-          if (elapsed >= totalMs) {
+          if (failed) {
+            exportRafId = null;
             resolve();
             return;
           }
-          requestAnimationFrame(step);
+          try {
+            const elapsed = now - startTs;
+            const t = Math.max(0, Math.min(this.duration, elapsed / 1000));
+            this.renderAt(t);
+            this.onTimeUpdate(t, this.duration);
+            onProgress(clamp01(elapsed / totalMs), t, this.duration);
+            if (elapsed >= totalMs) {
+              exportRafId = null;
+              resolve();
+              return;
+            }
+            exportRafId = requestAnimationFrame(step);
+          } catch (err) {
+            failed = true;
+            failedErr = err;
+            exportRafId = null;
+            resolve();
+          }
         };
-        requestAnimationFrame(step);
+        exportRafId = requestAnimationFrame(step);
       });
 
       if (recorder.state !== 'inactive') {
+        armDoneTimeout(() => {
+          if (failed) {
+            rejectDone(failedErr || new Error('Recording failed.'));
+          } else if (cancelled || this.exportCancel) {
+            resolveDone(null);
+          } else {
+            rejectDone(new Error('Recording timed out while finalizing video.'));
+          }
+        });
         recorder.stop();
+      } else if (failed) {
+        rejectDone(failedErr || new Error('Recording failed.'));
+      } else if (cancelled || this.exportCancel) {
+        resolveDone(null);
+      } else {
+        armDoneTimeout(() => resolveDone(null));
+      }
+
+      if (failed && failedErr) {
+        throw failedErr;
       }
       return await donePromise;
     } finally {
-      stream.getTracks().forEach((tr) => tr.stop());
+      if (exportRafId !== null) {
+        cancelAnimationFrame(exportRafId);
+        exportRafId = null;
+      }
+      if (doneTimeoutId !== null) {
+        clearTimeout(doneTimeoutId);
+        doneTimeoutId = null;
+      }
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore errors when stopping an already-faulted recorder
+        }
+      }
+      if (stream) {
+        stream.getTracks().forEach((tr) => tr.stop());
+      }
       this.exporting = false;
       this.exportCancel = false;
-      this.onStateChange({ playing: false, exporting: false });
+      this.onStateChange(
+        this._contextLost
+          ? { playing: false, exporting: false, contextLost: true }
+          : { playing: false, exporting: false }
+      );
     }
   }
 
   dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this.exporting) {
+      this.exportCancel = true;
+    }
     this.pause();
-    disposeGroup(this.dynamicGroup);
+
+    if (this._onContextLost) {
+      this.glCanvas.removeEventListener('webglcontextlost', this._onContextLost, false);
+      this._onContextLost = null;
+    }
+    if (this._onContextRestored) {
+      this.glCanvas.removeEventListener('webglcontextrestored', this._onContextRestored, false);
+      this._onContextRestored = null;
+    }
+
+    const disposed = new Set();
+    if (this.dynamicGroup) {
+      disposeObject3D(this.dynamicGroup, disposed);
+      this.dynamicGroup.clear();
+    }
+    if (this.borderGroup) {
+      disposeObject3D(this.borderGroup, disposed);
+      this.borderGroup.clear();
+    }
+    for (const obj of [
+      this.earthMesh,
+      this.starsMesh,
+      this.atmoMesh,
+      this.cloudMesh,
+      this.groundGlow,
+      this.planeShadow,
+      this.bigCar,
+      this.bigBus,
+      this.bigTrain,
+      this.bigPlane,
+    ]) {
+      if (obj) disposeObject3D(obj, disposed);
+    }
+    if (this.earthMat) disposeMaterial(this.earthMat, disposed);
+    if (this.borderMat) disposeMaterial(this.borderMat, disposed);
+    for (const tex of [this.dayTex, this.nightTex]) {
+      if (tex && !disposed.has(tex) && typeof tex.dispose === 'function') {
+        disposed.add(tex);
+        tex.dispose();
+      }
+    }
+
+    this.scene.clear();
+    this.earthMesh = null;
+    this.earthMat = null;
+    this.borderMat = null;
+    this.dayTex = null;
+    this.nightTex = null;
+    this.legs = [];
+    this.pulseRings = [];
+    this.shockwaves = [];
+    this.nodeMap.clear();
+    this.monumentMap.clear();
+    this.visitedTimes.clear();
+    this.arrivalEvents.clear();
+    this.monthColors.clear();
+    this.tripById.clear();
+    this.ready = false;
+
     this.renderer.dispose();
   }
 }
