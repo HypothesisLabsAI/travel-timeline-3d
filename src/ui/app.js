@@ -296,6 +296,35 @@ export function mountStudio(root) {
     text: 'Export Video',
     disabled: true,
   });
+  const coverPngBtn = el('button', {
+    type: 'button',
+    id: 'btn-cover-png',
+    className: 'btn btn-ghost topbar-more-item',
+    role: 'menuitem',
+    text: 'Cover PNG',
+    title: 'Download current frame as 1080×1920 PNG',
+    disabled: true,
+    onClick: async () => {
+      closeMoreMenu();
+      if (!engineReady || engine.exporting || contextLost) return;
+      try {
+        const snap = { title: plan.title, year: plan.year };
+        const { blob } = await engine.captureCoverPng();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const slug = snap.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'travel-reel';
+        a.href = url;
+        a.download = `${slug}-${snap.year}-cover.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5_000);
+        showToast(`Saved cover PNG (${(blob.size / 1024).toFixed(0)} KB)`);
+      } catch (err) {
+        showToast(err?.message || 'Could not capture cover PNG.', true);
+      }
+    },
+  });
   const routeStatusEl = el('div', {
     className: 'status-banner',
     style: { display: 'none' },
@@ -651,7 +680,7 @@ export function mountStudio(root) {
     'aria-label': 'More actions',
     'data-open': 'false',
     hidden: true,
-  }, [shareLinkBtn, exportJsonBtn, importJsonBtn, securityBtn]);
+  }, [coverPngBtn, shareLinkBtn, exportJsonBtn, importJsonBtn, securityBtn]);
   const moreMenuWrap = el('div', { className: 'topbar-more-wrap' }, [moreMenuBtn, moreMenuEl]);
 
   // Topbar
@@ -722,6 +751,7 @@ export function mountStudio(root) {
       scrubber.disabled = locked;
       restartBtn.disabled = locked;
       exportBtn.disabled = locked;
+      coverPngBtn.disabled = locked;
       presetSelect.disabled = exporting;
       importJsonBtn.disabled = exporting;
       shareLinkBtn.disabled = exporting;
@@ -2581,6 +2611,7 @@ export function mountStudio(root) {
         restartBtn.disabled = locked;
         scrubber.disabled = locked;
         exportBtn.disabled = locked;
+        coverPngBtn.disabled = locked;
         // Show a dynamic mid-action preview frame on load so it immediately pops
         if (!engine.exporting && !contextLost) {
           engine.seek(Math.min(plan.durationSec * 0.28, plan.durationSec - 3.5));

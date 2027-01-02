@@ -1,7 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { fetchRoadRoute, haversineKm, searchPlaces, slerpUnit } from '../src/core/geo.js';
+import { fetchRoadRoute, haversineKm, searchPlaces } from '../src/core/geo.js';
+import { slerpUnit } from '../src/engine/sphereMath.js';
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {

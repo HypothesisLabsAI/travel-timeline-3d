@@ -12,14 +12,14 @@ import {
   LINE_STYLE_TO_ID,
   MONUMENT_NAMES,
 } from '../core/constants.js';
+import { haversineKm } from '../core/geoMath.js';
 import {
-  haversineKm,
   llToUnit,
   llToVec,
   slerpUnit,
   orientOnSphere,
   placeUprightOnGlobe,
-} from '../core/geo.js';
+} from './sphereMath.js';
 import { computePlanStats } from '../core/schema.js';
 import {
   createStars,
@@ -249,6 +249,8 @@ export class GlobeReelEngine {
     this.visitedTimes = new Map();
     this.arrivalEvents = new Map();
     this.monthColors = new Map();
+    this.monthTripColors = new Map();
+    this.tripRanges = new Map();
     this.pulseRings = [];
     this.shockwaves = [];
     this.homeStop = { lat: 51.5072, lon: -0.1276, label: 'London', country: 'GB' };
@@ -450,10 +452,19 @@ export class GlobeReelEngine {
 
     if (Array.isArray(bordersRes)) {
       this.borderMat = new THREE.LineBasicMaterial({ color: '#dbeafe', transparent: true, opacity: 0.26 });
+      const coords = [];
       for (const seg of bordersRes) {
         if (!Array.isArray(seg) || seg.length < 2) continue;
-        const bp = seg.map((p) => llToVec(p[0], p[1], GLOBE_R + 0.1));
-        this.borderGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(bp), this.borderMat));
+        for (let i = 1; i < seg.length; i++) {
+          const a = llToVec(seg[i - 1][0], seg[i - 1][1], GLOBE_R + 0.1);
+          const b = llToVec(seg[i][0], seg[i][1], GLOBE_R + 0.1);
+          coords.push(a.x, a.y, a.z, b.x, b.y, b.z);
+        }
+      }
+      if (coords.length > 0) {
+        const borderGeo = new THREE.BufferGeometry();
+        borderGeo.setAttribute('position', new THREE.Float32BufferAttribute(coords, 3));
+        this.borderGroup.add(new THREE.LineSegments(borderGeo, this.borderMat));
       }
     }
 
@@ -478,6 +489,8 @@ export class GlobeReelEngine {
     this.visitedTimes.clear();
     this.arrivalEvents.clear();
     this.monthColors.clear();
+    this.monthTripColors.clear();
+    this.tripRanges.clear();
     this.pulseRings = [];
     this.shockwaves = [];
 
@@ -494,6 +507,14 @@ export class GlobeReelEngine {
     const allUnits = [];
     activeTrips.forEach((tr) => {
       this.monthColors.set(tr.monthIdx, tr.color);
+      let mList = this.monthTripColors.get(tr.monthIdx);
+      if (!mList) {
+        mList = [];
+        this.monthTripColors.set(tr.monthIdx, mList);
+      }
+      if (!mList.includes(tr.color)) {
+        mList.push(tr.color);
+      }
       this.tripOrder.push(tr.id);
       this.tripById.set(tr.id, tr);
       for (const s of tr.stops) {
@@ -792,6 +813,13 @@ export class GlobeReelEngine {
         startKm,
         endKm,
       });
+      const existingRange = this.tripRanges.get(m.trip.id);
+      if (!existingRange) {
+        this.tripRanges.set(m.trip.id, { t0, t1 });
+      } else {
+        if (t0 < existingRange.t0) existingRange.t0 = t0;
+        if (t1 > existingRange.t1) existingRange.t1 = t1;
+      }
     });
 
     const seenStops = new Map();
@@ -1457,9 +1485,9 @@ export class GlobeReelEngine {
 
       const activeTripProg = (() => {
         if (!activeLeg || isOutro) return 0;
-        const tLegs = this.legs.filter((l) => l.trip.id === activeLeg.trip.id);
-        if (!tLegs.length) return 0;
-        return clamp01((t - tLegs[0].t0) / Math.max(0.01, tLegs[tLegs.length - 1].t1 - tLegs[0].t0));
+        const range = this.tripRanges.get(activeLeg.trip.id);
+        if (!range) return 0;
+        return clamp01((t - range.t0) / Math.max(0.01, range.t1 - range.t0));
       })();
 
       const padX = 44;
@@ -1475,6 +1503,7 @@ export class GlobeReelEngine {
 
       MONTHS_SHORT.forEach((mLabel, mIdx) => {
         const sx = padX + mIdx * (segW + gap);
+        const mColors = this.monthTripColors.get(mIdx) || [];
         const fallbackColor = this.monthColors.get(mIdx) || null;
         const isActive = (!isOutro && mIdx === activeMonthIdx) || (isOutro && mIdx === waveMonthIdx);
         const tripColor =
@@ -1492,10 +1521,19 @@ export class GlobeReelEngine {
         if (tripColor && !isActive && !isPast) {
           ctx.save();
           ctx.globalAlpha = barAlpha * 0.45;
-          ctx.fillStyle = tripColor;
           ctx.beginPath();
           ctx.roundRect(sx, y, segW, h, h / 2);
-          ctx.fill();
+          ctx.clip();
+          if (mColors.length > 1) {
+            const sliceW = segW / mColors.length;
+            mColors.forEach((c, ci) => {
+              ctx.fillStyle = c;
+              ctx.fillRect(sx + ci * sliceW, y, sliceW + 0.5, h);
+            });
+          } else {
+            ctx.fillStyle = tripColor;
+            ctx.fillRect(sx, y, segW, h);
+          }
           ctx.restore();
         } else {
           ctx.fillStyle = isActive ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.16)';
@@ -1513,12 +1551,23 @@ export class GlobeReelEngine {
           ctx.roundRect(sx, y, fw, h, h / 2);
           ctx.fill();
         } else if (isPast && tripColor) {
-          ctx.shadowColor = tripColor;
+          ctx.save();
+          ctx.shadowColor = mColors.length > 1 ? mColors[0] : tripColor;
           ctx.shadowBlur = isOutro ? 10 : 6;
-          ctx.fillStyle = tripColor;
           ctx.beginPath();
           ctx.roundRect(sx, y, segW, h, h / 2);
-          ctx.fill();
+          ctx.clip();
+          if (mColors.length > 1) {
+            const sliceW = segW / mColors.length;
+            mColors.forEach((c, ci) => {
+              ctx.fillStyle = c;
+              ctx.fillRect(sx + ci * sliceW, y, sliceW + 0.5, h);
+            });
+          } else {
+            ctx.fillStyle = tripColor;
+            ctx.fillRect(sx, y, segW, h);
+          }
+          ctx.restore();
         }
 
         const labelY = barCenterY + 38;
@@ -1775,6 +1824,36 @@ export class GlobeReelEngine {
     this.exportCancel = true;
   }
 
+  getRenderStats() {
+    const info = this.renderer?.info?.render;
+    return {
+      calls: info?.calls ?? 0,
+      triangles: info?.triangles ?? 0,
+      lines: info?.lines ?? 0,
+      borderChildren: this.borderGroup?.children?.length ?? 0,
+    };
+  }
+
+  captureCoverPng() {
+    if (!this.ready || this._disposed || this._contextLost) {
+      return Promise.reject(new Error('3D globe preview is not ready.'));
+    }
+    this.renderAt(this.currentTime);
+    return new Promise((resolve, reject) => {
+      if (typeof this.hudCanvas.toBlob !== 'function') {
+        reject(new Error('PNG export is not supported in this browser.'));
+        return;
+      }
+      this.hudCanvas.toBlob((blob) => {
+        if (!blob) {
+          reject(new Error('Failed to capture cover image.'));
+          return;
+        }
+        resolve({ blob, width: STAGE_W, height: STAGE_H });
+      }, 'image/png');
+    });
+  }
+
   async exportVideo(onProgress = () => {}) {
     if (this.exporting) return null;
     if (!this.ready || this._disposed || this._contextLost) {
@@ -2028,6 +2107,8 @@ export class GlobeReelEngine {
     this.visitedTimes.clear();
     this.arrivalEvents.clear();
     this.monthColors.clear();
+    this.monthTripColors.clear();
+    this.tripRanges.clear();
     this.tripById.clear();
     this.ready = false;
 

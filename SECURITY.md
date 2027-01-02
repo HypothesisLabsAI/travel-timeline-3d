@@ -15,7 +15,7 @@
 
 - **No accounts, database, or tracking.**
 - **No frontend secrets:** Upstream OpenStreetMap/Nominatim and OSRM endpoints are keyless.
-- **No third-party font requests:** `Inter` web fonts (`400`–`900`) are self-hosted in `public/fonts/`.
+- **No third-party font requests:** Single self-hosted variable `Inter` web font (`inter-latin-wght-normal.woff2`, weights `100`–`900`) in `public/fonts/`.
 
 ## Implemented Protections
 

@@ -47,11 +47,12 @@ jobs:
           set -euo pipefail
           for asset in \
             dist/index.html \
+            dist/favicon.svg \
             dist/globe/earth_blue.jpg \
             dist/globe/earth_night.jpg \
             dist/globe/earth_topo.png \
             dist/data/borders_slim.json \
-            dist/fonts/inter-latin-400-normal.woff2; do
+            dist/fonts/inter-latin-wght-normal.woff2; do
             if [ ! -s "$asset" ]; then
               echo "ERROR: Missing or empty required asset: $asset" >&2
               exit 1

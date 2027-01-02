@@ -67,7 +67,7 @@ Vite serves the app at `http://localhost:5173` and mounts the local `/api/geocod
 - **Earth Imagery (`public/globe/earth_blue.jpg`, `earth_night.jpg`):** NASA Blue Marble & Black Marble (public domain)
 - **Elevation Texture (`public/globe/earth_topo.png`):** 2048×1024 8-bit grayscale topography/DEM texture *(source and license are not recorded in this repository — confirm provenance/attribution before public redistribution)*
 - **Country Borders (`public/data/borders_slim.json`):** Natural Earth 1:50m (public domain)
-- **Web Fonts (`public/fonts/inter-latin-*.woff2`):** Self-hosted Inter (weights `400`–`900`)
+- **Web Fonts (`public/fonts/inter-latin-wght-normal.woff2`):** Self-hosted variable Inter (`font-weight: 100 900`, `48 KB`)
 - **Geocoding & Road Routes:** OpenStreetMap / Nominatim & Project OSRM *(public OSRM serves driving geometries, so `train` and `bus` legs also follow those corridors)*
 
 Please retain required attributions when hosting or sharing publicly, and respect Nominatim/OSRM fair-use limits.

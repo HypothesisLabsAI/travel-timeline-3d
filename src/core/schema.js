@@ -6,7 +6,7 @@ import {
   LINE_STYLE_MODES,
   LINE_STYLE_OVERRIDES,
 } from './constants.js';
-import { haversineKm } from './geo.js';
+import { haversineKm } from './geoMath.js';
 
 const HEX_RE = /^#[0-9a-fA-F]{6}$/;
 const CC_RE = /^[A-Z]{2}$/;
