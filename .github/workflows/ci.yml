@@ -48,6 +48,7 @@ jobs:
           for asset in \
             dist/index.html \
             dist/favicon.svg \
+            dist/og-preview.png \
             dist/globe/earth_blue.jpg \
             dist/globe/earth_night.jpg \
             dist/globe/earth_topo.png \
@@ -68,3 +69,38 @@ jobs:
 
       - name: Audit production dependencies
         run: npm run audit:prod
+
+      - name: Upload built dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist/
+          retention-days: 1
+
+  e2e:
+    runs-on: ubuntu-latest
+    needs: verify
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-bundle
+          path: dist/
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright Chromium
+        run: |
+          pip install --no-cache-dir playwright
+          playwright install --with-deps chromium
+
+      - name: Run E2E smoke suite
+        run: python3 tests/e2e/smoke.py

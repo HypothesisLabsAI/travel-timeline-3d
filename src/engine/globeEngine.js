@@ -11,7 +11,35 @@ import {
   MODE_STYLE_ID,
   LINE_STYLE_TO_ID,
   MONUMENT_NAMES,
+  ASPECT_RATIO_MAP,
+  convertDistance,
 } from '../core/constants.js';
+
+export function getExportFormatInfo() {
+  const supported =
+    typeof MediaRecorder !== 'undefined' &&
+    typeof HTMLCanvasElement !== 'undefined' &&
+    typeof HTMLCanvasElement.prototype.captureStream === 'function';
+  if (!supported) {
+    return { supported: false, mimeType: '', ext: 'webm', label: 'Unsupported', isWebmOnly: true };
+  }
+  const candidates = [
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4',
+    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp8',
+    'video/webm',
+  ];
+  const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+  const isMp4 = mimeType.includes('mp4');
+  return {
+    supported: true,
+    mimeType,
+    ext: isMp4 ? 'mp4' : 'webm',
+    label: isMp4 ? 'MP4 (H.264)' : mimeType.includes('vp9') ? 'WebM (VP9)' : 'WebM',
+    isWebmOnly: !isMp4,
+  };
+}
 import { haversineKm } from '../core/geoMath.js';
 import {
   llToUnit,
@@ -216,8 +244,11 @@ function createGlowHaloMaterial(hexColor) {
 export class GlobeReelEngine {
   constructor(hudCanvas, { onTimeUpdate, onStateChange } = {}) {
     this.hudCanvas = hudCanvas;
-    this.hudCanvas.width = STAGE_W;
-    this.hudCanvas.height = STAGE_H;
+    this.stageW = STAGE_W;
+    this.stageH = STAGE_H;
+    this.aspectRatio = '9:16';
+    this.hudCanvas.width = this.stageW;
+    this.hudCanvas.height = this.stageH;
     this.ctx = hudCanvas.getContext('2d');
 
     this.glCanvas = document.createElement('canvas');
@@ -420,6 +451,8 @@ export class GlobeReelEngine {
         uSun: { value: this.sunDir.clone() },
         uNightMix: { value: 0.0 },
         uGolden: { value: 0.0 },
+        uThemeTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+        uSaturation: { value: 1.0 },
       },
       vertexShader: `
         varying vec2 vUv; varying vec3 vNormalW;
@@ -431,14 +464,16 @@ export class GlobeReelEngine {
       `,
       fragmentShader: `
         uniform sampler2D uDay, uNight;
-        uniform vec3 uSun;
-        uniform float uNightMix, uGolden;
+        uniform vec3 uSun, uThemeTint;
+        uniform float uNightMix, uGolden, uSaturation;
         varying vec2 vUv; varying vec3 vNormalW;
         void main() {
           vec3 day = texture2D(uDay, vUv).rgb;
           vec3 night = texture2D(uNight, vUv).rgb;
           float ndl = max(0.0, dot(vNormalW, normalize(uSun)));
           vec3 graded = pow(max(day, vec3(0.0)), vec3(1.10));
+          float lum = dot(graded, vec3(0.299, 0.587, 0.114));
+          graded = mix(vec3(lum), graded, uSaturation) * uThemeTint;
           vec3 litDay = graded * (0.68 + 0.84 * ndl);
           vec3 goldenTint = litDay * vec3(1.18, 1.02, 0.82) + vec3(0.04, 0.02, 0.0) * ndl;
           vec3 dayOrGold = mix(litDay, goldenTint, uGolden);
@@ -472,9 +507,44 @@ export class GlobeReelEngine {
     this.setPlan(initialPlan, { resetTime: true });
   }
 
+  _applyStageSize(aspectId = '9:16') {
+    const spec = ASPECT_RATIO_MAP[aspectId] || ASPECT_RATIO_MAP['9:16'];
+    if (this.stageW === spec.w && this.stageH === spec.h && this.aspectRatio === spec.id) return;
+    this.aspectRatio = spec.id;
+    this.stageW = spec.w;
+    this.stageH = spec.h;
+    this.hudCanvas.width = this.stageW;
+    this.hudCanvas.height = this.stageH;
+    this.glCanvas.width = this.stageW;
+    this.glCanvas.height = this.stageH;
+    this.camera.aspect = this.stageW / this.stageH;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(this.stageW, this.stageH, false);
+  }
+
+  _applyTheme(themeId = 'midnight') {
+    const themes = {
+      midnight: { bg: '#02050c', border: '#dbeafe', borderOp: 0.26, tint: [1.0, 1.0, 1.0], sat: 1.0 },
+      vintage:  { bg: '#120e09', border: '#fde68a', borderOp: 0.36, tint: [1.08, 0.94, 0.74], sat: 0.45 },
+      minimal:  { bg: '#05070b', border: '#94a3b8', borderOp: 0.44, tint: [0.56, 0.62, 0.72], sat: 0.14 },
+    };
+    const th = Object.hasOwn(themes, themeId) ? themes[themeId] : themes.midnight;
+    this.scene.background = new THREE.Color(th.bg);
+    if (this.borderMat) {
+      this.borderMat.color.set(th.border);
+      this.borderMat.opacity = th.borderOp;
+    }
+    if (this.earthMat?.uniforms?.uThemeTint) {
+      this.earthMat.uniforms.uThemeTint.value.set(th.tint[0], th.tint[1], th.tint[2]);
+      this.earthMat.uniforms.uSaturation.value = th.sat;
+    }
+  }
+
   setPlan(plan, { resetTime = false } = {}) {
     if (!this.ready || !plan || this.exporting || this._disposed) return;
     this.plan = plan;
+    this._applyStageSize(plan.aspectRatio);
+    this._applyTheme(plan.globeTheme);
     this.stats = computePlanStats(plan);
     this.duration = plan.durationSec;
     this.introDur = Math.min(2.2, Math.max(1.2, this.duration * 0.095));
@@ -1225,27 +1295,38 @@ export class GlobeReelEngine {
     if (p.z < -1 || p.z > 1) return null;
     const camDir = this.camera.position.clone().sub(vec3).normalize();
     if (vec3.clone().normalize().dot(camDir) < -0.04) return null;
-    return [(p.x * 0.5 + 0.5) * STAGE_W, (-p.y * 0.5 + 0.5) * STAGE_H];
+    return [(p.x * 0.5 + 0.5) * this.stageW, (-p.y * 0.5 + 0.5) * this.stageH];
   }
 
   _drawHUD(t, activeLeg, currentKm, activeFrac, nightBlend, outroPulseIdx) {
     const ctx = this.ctx;
-    ctx.clearRect(0, 0, STAGE_W, STAGE_H);
-    ctx.drawImage(this.glCanvas, 0, 0, STAGE_W, STAGE_H);
+    const W = this.stageW;
+    const H = this.stageH;
+    const s = Math.min(1, Math.max(0.62, H / 1920));
+    const unit = this.plan.distanceUnit === 'mi' ? 'mi' : 'km';
+    const unitShort = unit.toUpperCase();
+    const unitLong = unit === 'mi' ? 'MILES' : 'KILOMETRES';
+    const displayKm = Math.round(convertDistance(currentKm, unit));
+    const displayTotal = Math.round(convertDistance(this.stats.totalKm, unit));
 
-    const tg = ctx.createLinearGradient(0, 0, 0, 460);
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(this.glCanvas, 0, 0, W, H);
+
+    const topGradH = Math.round(460 * s);
+    const tg = ctx.createLinearGradient(0, 0, 0, topGradH);
     tg.addColorStop(0, 'rgba(2,5,12,0.95)');
     tg.addColorStop(0.55, 'rgba(2,5,12,0.52)');
     tg.addColorStop(1, 'rgba(2,5,12,0)');
     ctx.fillStyle = tg;
-    ctx.fillRect(0, 0, STAGE_W, 460);
+    ctx.fillRect(0, 0, W, topGradH);
 
-    const bg = ctx.createLinearGradient(0, STAGE_H - 540, 0, STAGE_H);
+    const botGradH = Math.round(540 * s);
+    const bg = ctx.createLinearGradient(0, H - botGradH, 0, H);
     bg.addColorStop(0, 'rgba(2,5,12,0)');
     bg.addColorStop(0.42, 'rgba(2,5,12,0.62)');
     bg.addColorStop(1, 'rgba(2,5,12,0.96)');
     ctx.fillStyle = bg;
-    ctx.fillRect(0, STAGE_H - 540, STAGE_W, 540);
+    ctx.fillRect(0, H - botGradH, W, botGradH);
 
     const outroStartT = this.duration - this.outroDur;
     const isOutro = t >= outroStartT;
@@ -1262,23 +1343,23 @@ export class GlobeReelEngine {
     for (const key of candidateKeys) {
       const info = this.seenStops.get(key);
       if (!info) continue;
-      const s = info.stop;
-      const sp = this._project(llToVec(s.lon, s.lat, GLOBE_R + (s.monument && this.plan.showMonuments ? 0.85 : 0.36)));
+      const stStop = info.stop;
+      const sp = this._project(llToVec(stStop.lon, stStop.lat, GLOBE_R + (stStop.monument && this.plan.showMonuments ? 0.85 : 0.36)));
       if (!sp) continue;
       const [sx, sy] = sp;
-      if (sx < 50 || sx > STAGE_W - 50 || sy < 350 || sy > 1420) continue;
+      if (sx < 50 || sx > W - 50 || sy < topGradH * 0.65 || sy > H - botGradH * 0.8) continue;
 
       ctx.save();
-      ctx.font = `700 22px ${fontFamily}`;
-      const cc = s.country && s.country !== 'UN' ? s.country : '•';
-      const maxBadgeW = STAGE_W - 48;
+      ctx.font = `700 ${Math.round(22 * Math.max(0.85, s))}px ${fontFamily}`;
+      const cc = stStop.country && stStop.country !== 'UN' ? stStop.country : '•';
+      const maxBadgeW = W - 48;
       const badgeW = 36;
       const labelPad = 26;
       const maxLabelW = Math.max(0, maxBadgeW - badgeW - labelPad);
-      const tw = Math.min(maxLabelW, ctx.measureText(s.label).width);
+      const tw = Math.min(maxLabelW, ctx.measureText(stStop.label).width);
       const pw = Math.min(maxBadgeW, tw + badgeW + labelPad);
       const ph = 40;
-      const px = Math.max(24, Math.min(STAGE_W - pw - 24, sx - pw / 2));
+      const px = Math.max(24, Math.min(W - pw - 24, sx - pw / 2));
       const py = sy - ph - 14;
       const hits = placed.some((b) => !(px + pw < b.x || px > b.x + b.w || py + ph < b.y || py > b.y + b.h));
       if (hits && (!activeLeg || key !== activeLeg.toKey)) {
@@ -1306,19 +1387,20 @@ export class GlobeReelEngine {
       ctx.textBaseline = 'middle';
       ctx.fillText(cc, px + 23, py + 20.5, 26);
 
-      ctx.font = `700 22px ${fontFamily}`;
+      ctx.font = `700 ${Math.round(22 * Math.max(0.85, s))}px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.textAlign = 'left';
-      ctx.fillText(s.label, px + badgeW + 12, py + ph / 2 + 1, Math.max(0, pw - badgeW - labelPad));
+      ctx.fillText(stStop.label, px + badgeW + 12, py + ph / 2 + 1, Math.max(0, pw - badgeW - labelPad));
 
       if (!isOutro && activeLeg && key === activeLeg.toKey && activeFrac > 0.64) {
+        const legDisp = Math.round(convertDistance(activeLeg.distanceKm, unit));
         ctx.globalAlpha = easeOutCubic(clamp01((activeFrac - 0.64) / 0.16));
         ctx.font = `800 22px ${fontFamily}`;
         ctx.fillStyle = activeLeg.color;
         ctx.textAlign = 'center';
         ctx.shadowColor = 'rgba(0,0,0,0.92)';
         ctx.shadowBlur = 12;
-        ctx.fillText(`+${Math.round(activeLeg.distanceKm).toLocaleString('en-US')} km`, px + pw / 2, py - 14, STAGE_W - 80);
+        ctx.fillText(`+${legDisp.toLocaleString('en-US')} ${unit}`, px + pw / 2, py - 14, W - 80);
       }
       ctx.restore();
     }
@@ -1329,22 +1411,22 @@ export class GlobeReelEngine {
       ctx.save();
       ctx.globalAlpha = a;
       ctx.textAlign = 'center';
-      ctx.font = `800 24px ${fontFamily}`;
+      ctx.font = `800 ${Math.round(24 * s)}px ${fontFamily}`;
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 180, STAGE_W - 80);
-      ctx.font = `900 84px ${fontFamily}`;
+      ctx.fillText(this.plan.eyebrow.toUpperCase(), W / 2, Math.round(180 * s), W - 80);
+      ctx.font = `900 ${Math.round(84 * s)}px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.82)';
       ctx.shadowBlur = 24;
-      ctx.fillText(this.plan.title, STAGE_W / 2, 272, STAGE_W - 80);
+      ctx.fillText(this.plan.title, W / 2, Math.round(272 * s), W - 80);
       ctx.shadowBlur = 0;
-      ctx.font = `600 25px ${fontFamily}`;
+      ctx.font = `600 ${Math.round(25 * s)}px ${fontFamily}`;
       ctx.fillStyle = 'rgba(226,232,240,0.92)';
       ctx.fillText(
-        `${this.stats.totalTrips} Trips  •  ${this.stats.totalPlaces} Places  •  ${this.stats.totalKm.toLocaleString('en-US')} km`,
-        STAGE_W / 2,
-        326,
-        STAGE_W - 80
+        `${this.stats.totalTrips} Trips  •  ${this.stats.totalPlaces} Places  •  ${displayTotal.toLocaleString('en-US')} ${unit}`,
+        W / 2,
+        Math.round(326 * s),
+        W - 80
       );
       ctx.restore();
     }
@@ -1360,31 +1442,31 @@ export class GlobeReelEngine {
       ctx.globalAlpha = hudA;
       ctx.textAlign = 'center';
 
-      ctx.font = `800 22px ${fontFamily}`;
+      ctx.font = `800 ${Math.round(22 * s)}px ${fontFamily}`;
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 128, STAGE_W - 80);
+      ctx.fillText(this.plan.eyebrow.toUpperCase(), W / 2, Math.round(128 * s), W - 80);
 
-      ctx.font = `900 72px ${fontFamily}`;
+      ctx.font = `900 ${Math.round(72 * s)}px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.88)';
       ctx.shadowBlur = 24;
-      ctx.fillText(monthLabel, STAGE_W / 2, 210, STAGE_W - 80);
+      ctx.fillText(monthLabel, W / 2, Math.round(210 * s), W - 80);
 
       ctx.shadowBlur = 0;
       const pillTxt = showCrumb
         ? `${activeLeg.from.label} → ${activeLeg.to.label}  •  ${MODE_LABELS[activeLeg.mode]}  •  ${activeLeg.legNum}/${this.legs.length}`
         : `${activeLeg.to.label}  •  ${MODE_LABELS[activeLeg.mode]}${monName ? '  •  ' + monName : ''}`;
-      ctx.font = showCrumb ? `700 21px ${fontFamily}` : `700 22px ${fontFamily}`;
+      ctx.font = showCrumb ? `700 ${Math.round(21 * Math.max(0.82, s))}px ${fontFamily}` : `700 ${Math.round(22 * Math.max(0.82, s))}px ${fontFamily}`;
       const ptw = ctx.measureText(pillTxt).width;
-      const pillW = Math.min(STAGE_W - 60, ptw + 66);
-      const pillH = 44;
-      const pillX = (STAGE_W - pillW) / 2;
-      const pillY = 236;
+      const pillW = Math.min(W - 60, ptw + 66);
+      const pillH = Math.round(44 * Math.max(0.85, s));
+      const pillX = (W - pillW) / 2;
+      const pillY = Math.round(236 * s);
       ctx.fillStyle = 'rgba(7, 14, 26, 0.88)';
       ctx.strokeStyle = activeLeg.color;
       ctx.lineWidth = 2.0;
       ctx.beginPath();
-      ctx.roundRect(pillX, pillY, pillW, pillH, 22);
+      ctx.roundRect(pillX, pillY, pillW, pillH, pillH / 2);
       ctx.fill();
       ctx.stroke();
       this._drawModeIcon(activeLeg.mode, pillX + 26, pillY + pillH / 2, 21, activeLeg.color);
@@ -1402,22 +1484,22 @@ export class GlobeReelEngine {
       if (subParts.length) {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'alphabetic';
-        ctx.font = `700 17px ${fontFamily}`;
+        ctx.font = `700 ${Math.round(17 * Math.max(0.85, s))}px ${fontFamily}`;
         ctx.fillStyle = 'rgba(203,213,225,0.86)';
-        ctx.fillText(subParts.join('  •  '), STAGE_W / 2, 308, STAGE_W - 80);
+        ctx.fillText(subParts.join('  •  '), W / 2, pillY + pillH + Math.round(28 * s), W - 80);
       }
 
       ctx.textAlign = 'center';
       ctx.textBaseline = 'alphabetic';
-      ctx.font = `900 94px ${fontFamily}`;
+      ctx.font = `900 ${Math.round(94 * s)}px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.88)';
       ctx.shadowBlur = 24;
-      ctx.fillText(Math.round(currentKm).toLocaleString('en-US'), STAGE_W / 2, 1602, STAGE_W - 80);
+      ctx.fillText(displayKm.toLocaleString('en-US'), W / 2, H - Math.round(318 * s), W - 80);
       ctx.shadowBlur = 0;
-      ctx.font = `800 20px ${fontFamily}`;
+      ctx.font = `800 ${Math.round(20 * Math.max(0.82, s))}px ${fontFamily}`;
       ctx.fillStyle = activeLeg.color;
-      ctx.fillText(`KILOMETRES · APPROX.  •  ${activeLeg.trip.name.toUpperCase()}`, STAGE_W / 2, 1640, STAGE_W - 80);
+      ctx.fillText(`${unitLong} · APPROX.  •  ${activeLeg.trip.name.toUpperCase()}`, W / 2, H - Math.round(280 * s), W - 80);
       ctx.restore();
     }
 
@@ -1426,33 +1508,33 @@ export class GlobeReelEngine {
       ctx.save();
       ctx.globalAlpha = outroBlend;
       ctx.textAlign = 'center';
-      ctx.font = `800 24px ${fontFamily}`;
+      ctx.font = `800 ${Math.round(24 * s)}px ${fontFamily}`;
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(this.plan.eyebrow.toUpperCase(), STAGE_W / 2, 168, STAGE_W - 80);
-      ctx.font = `900 104px ${fontFamily}`;
+      ctx.fillText(this.plan.eyebrow.toUpperCase(), W / 2, Math.round(168 * s), W - 80);
+      ctx.font = `900 ${Math.round(104 * s)}px ${fontFamily}`;
       ctx.fillStyle = '#FFFFFF';
       ctx.shadowColor = 'rgba(0,0,0,0.88)';
       ctx.shadowBlur = 26;
-      ctx.fillText(`${this.stats.totalKm.toLocaleString('en-US')} KM`, STAGE_W / 2, 272, STAGE_W - 80);
+      ctx.fillText(`${displayTotal.toLocaleString('en-US')} ${unitShort}`, W / 2, Math.round(272 * s), W - 80);
       ctx.shadowBlur = 12;
-      ctx.font = `700 24px ${fontFamily}`;
+      ctx.font = `700 ${Math.round(24 * Math.max(0.82, s))}px ${fontFamily}`;
       ctx.fillStyle = 'rgba(226,232,240,0.92)';
-      ctx.fillText(this.plan.title.toUpperCase(), STAGE_W / 2, 322, STAGE_W - 80);
+      ctx.fillText(this.plan.title.toUpperCase(), W / 2, Math.round(322 * s), W - 80);
 
       if (this.plan.showModeLegend !== false && this.plan.lineStyleMode !== 'solid') {
-        this._drawLegendChip(STAGE_W / 2, 1468, outroBlend * 0.94);
+        this._drawLegendChip(W / 2, H - Math.round(452 * s), outroBlend * 0.94);
       }
 
-      const cw = 900;
-      const ch = 122;
-      const cx = (STAGE_W - cw) / 2;
-      const cy = 1508;
+      const cw = Math.min(W - 80, 900);
+      const ch = Math.round(122 * s);
+      const cx = (W - cw) / 2;
+      const cy = H - Math.round(412 * s);
       ctx.shadowBlur = 0;
       ctx.fillStyle = 'rgba(7,14,26,0.86)';
       ctx.strokeStyle = 'rgba(255,255,255,0.22)';
       ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.roundRect(cx, cy, cw, ch, 24);
+      ctx.roundRect(cx, cy, cw, ch, Math.round(24 * s));
       ctx.fill();
       ctx.stroke();
 
@@ -1463,12 +1545,12 @@ export class GlobeReelEngine {
         { v: String(this.stats.totalModes), l: this.stats.totalModes === 1 ? 'MODE' : 'MODES' },
       ].forEach((st, i) => {
         const sx = cx + (cw / 4) * (i + 0.5);
-        ctx.font = `900 46px ${fontFamily}`;
+        ctx.font = `900 ${Math.round(46 * s)}px ${fontFamily}`;
         ctx.fillStyle = '#FFFFFF';
-        ctx.fillText(st.v, sx, cy + 60);
-        ctx.font = `700 18px ${fontFamily}`;
+        ctx.fillText(st.v, sx, cy + Math.round(60 * s));
+        ctx.font = `700 ${Math.round(18 * Math.max(0.75, s))}px ${fontFamily}`;
         ctx.fillStyle = 'rgba(203,213,225,0.86)';
-        ctx.fillText(st.l, sx, cy + 94);
+        ctx.fillText(st.l, sx, cy + Math.round(94 * s));
       });
       ctx.restore();
     }
@@ -1490,11 +1572,12 @@ export class GlobeReelEngine {
         return clamp01((t - range.t0) / Math.max(0.01, range.t1 - range.t0));
       })();
 
-      const padX = 44;
+      const padX = Math.round(44 * Math.max(1, W / 1080));
       const gap = 8;
-      const barTotalW = STAGE_W - padX * 2;
+      const barTotalW = Math.min(W - 88, Math.max(760, W - padX * 2));
+      const barStartX = (W - barTotalW) / 2;
       const segW = (barTotalW - gap * 11) / 12;
-      const barCenterY = 1712;
+      const barCenterY = H - Math.round(208 * s);
 
       ctx.save();
       ctx.globalAlpha = barAlpha;
@@ -1502,7 +1585,7 @@ export class GlobeReelEngine {
       ctx.textBaseline = 'middle';
 
       MONTHS_SHORT.forEach((mLabel, mIdx) => {
-        const sx = padX + mIdx * (segW + gap);
+        const sx = barStartX + mIdx * (segW + gap);
         const mColors = this.monthTripColors.get(mIdx) || [];
         const fallbackColor = this.monthColors.get(mIdx) || null;
         const isActive = (!isOutro && mIdx === activeMonthIdx) || (isOutro && mIdx === waveMonthIdx);
@@ -1570,7 +1653,7 @@ export class GlobeReelEngine {
           ctx.restore();
         }
 
-        const labelY = barCenterY + 38;
+        const labelY = barCenterY + Math.round(38 * Math.max(0.75, s));
         if (isActive && tripColor) {
           ctx.shadowBlur = 0;
           ctx.fillStyle = 'rgba(7, 14, 26, 0.92)';
@@ -1586,13 +1669,13 @@ export class GlobeReelEngine {
         ctx.shadowColor = tripColor || 'rgba(0,0,0,0.9)';
         if (tripColor) {
           ctx.font = isActive
-            ? `900 24px ${fontFamily}`
+            ? `900 ${Math.round(24 * Math.max(0.78, s))}px ${fontFamily}`
             : isOutro
-              ? `900 23px ${fontFamily}`
-              : `800 21px ${fontFamily}`;
+              ? `900 ${Math.round(23 * Math.max(0.78, s))}px ${fontFamily}`
+              : `800 ${Math.round(21 * Math.max(0.78, s))}px ${fontFamily}`;
           ctx.fillStyle = tripColor;
         } else {
-          ctx.font = `600 17px ${fontFamily}`;
+          ctx.font = `600 ${Math.round(17 * Math.max(0.8, s))}px ${fontFamily}`;
           ctx.fillStyle = 'rgba(203,213,225,0.58)';
         }
         ctx.fillText(mLabel, sx + segW / 2, labelY + 1);
@@ -1600,12 +1683,22 @@ export class GlobeReelEngine {
       ctx.restore();
     }
 
+    if (isOutro && this.plan.outroWatermark) {
+      ctx.save();
+      ctx.globalAlpha = outroBlend * 0.72;
+      ctx.textAlign = 'center';
+      ctx.font = `700 ${Math.round(20 * Math.max(0.8, s))}px ${fontFamily}`;
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(this.plan.outroWatermark, W / 2, H - Math.round(92 * s), W - 80);
+      ctx.restore();
+    }
+
     ctx.save();
     ctx.globalAlpha = 0.45;
     ctx.textAlign = 'center';
-    ctx.font = `600 16px ${fontFamily}`;
+    ctx.font = `600 ${Math.round(16 * Math.max(0.8, s))}px ${fontFamily}`;
     ctx.fillStyle = '#CBD5E1';
-    ctx.fillText('NASA Blue & Black Marble  •  Natural Earth  •  © OSM', STAGE_W / 2, 1868);
+    ctx.fillText('NASA Blue & Black Marble  •  Natural Earth  •  © OSM', W / 2, H - Math.round(52 * s), W - 80);
     ctx.restore();
   }
 
@@ -1714,13 +1807,26 @@ export class GlobeReelEngine {
       }
     }
 
+    const moodMode = this.plan.lightingMood || 'auto';
+    let finalNight = nightBlend;
+    let finalGolden = goldenBlend;
+    if (moodMode === 'day') {
+      finalNight = 0.0;
+      finalGolden = 0.0;
+    } else if (moodMode === 'golden') {
+      finalNight = 0.0;
+      finalGolden = 1.0;
+    } else if (moodMode === 'night') {
+      finalNight = 1.0;
+      finalGolden = 0.0;
+    }
     if (this.earthMat) {
-      this.earthMat.uniforms.uNightMix.value = nightBlend * 0.85;
-      this.earthMat.uniforms.uGolden.value = goldenBlend;
+      this.earthMat.uniforms.uNightMix.value = finalNight * 0.85;
+      this.earthMat.uniforms.uGolden.value = finalGolden;
     }
     if (this.atmoMesh?.material?.uniforms?.uColor) {
       this.atmoMesh.material.uniforms.uColor.value.set(
-        nightBlend > 0.25 ? '#60a5fa' : goldenBlend > 0.2 ? '#fbbf24' : '#22d3ee'
+        finalNight > 0.25 ? '#60a5fa' : finalGolden > 0.2 ? '#fbbf24' : '#22d3ee'
       );
     }
 
@@ -1849,12 +1955,12 @@ export class GlobeReelEngine {
           reject(new Error('Failed to capture cover image.'));
           return;
         }
-        resolve({ blob, width: STAGE_W, height: STAGE_H });
+        resolve({ blob, width: this.stageW, height: this.stageH });
       }, 'image/png');
     });
   }
 
-  async exportVideo(onProgress = () => {}) {
+  async exportVideo(onProgress = () => {}, { audioUrl = null, onVisibilityWarning = null } = {}) {
     if (this.exporting) return null;
     if (!this.ready || this._disposed || this._contextLost) {
       throw new Error(
@@ -1863,7 +1969,8 @@ export class GlobeReelEngine {
           : '3D globe engine is not ready yet.'
       );
     }
-    if (typeof MediaRecorder === 'undefined' || typeof this.hudCanvas.captureStream !== 'function') {
+    const fmt = getExportFormatInfo();
+    if (!fmt.supported) {
       throw new Error('Video recording is not supported in this browser. Try Chrome, Edge, or Safari.');
     }
 
@@ -1872,15 +1979,11 @@ export class GlobeReelEngine {
     this.exportCancel = false;
     this.onStateChange({ playing: false, exporting: true });
 
-    const candidates = [
-      'video/mp4;codecs=avc1.42E01E',
-      'video/mp4',
-      'video/webm;codecs=vp9',
-      'video/webm;codecs=vp8',
-      'video/webm',
-    ];
-    const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+    const mimeType = fmt.mimeType;
     let stream = null;
+    let audioCtx = null;
+    let audioEl = null;
+    let onVisChange = null;
     let recorder = null;
     let exportRafId = null;
     let doneTimeoutId = null;
@@ -1901,6 +2004,28 @@ export class GlobeReelEngine {
 
     try {
       stream = this.hudCanvas.captureStream(30);
+      if (typeof onVisibilityWarning === 'function' && typeof document !== 'undefined') {
+        onVisChange = () => {
+          if (document.hidden) onVisibilityWarning(true);
+        };
+        document.addEventListener('visibilitychange', onVisChange);
+      }
+      if (audioUrl && typeof AudioContext !== 'undefined') {
+        try {
+          audioEl = new Audio(audioUrl);
+          audioEl.loop = true;
+          audioEl.currentTime = 0;
+          audioCtx = new AudioContext();
+          const source = audioCtx.createMediaElementSource(audioEl);
+          const dest = audioCtx.createMediaStreamDestination();
+          source.connect(dest);
+          const [audioTrack] = dest.stream.getAudioTracks();
+          if (audioTrack) stream.addTrack(audioTrack);
+          await audioEl.play().catch(() => {});
+        } catch {
+          // Continue silent if browser blocks local audio capture
+        }
+      }
       recorder = new MediaRecorder(
         stream,
         mimeType ? { mimeType, videoBitsPerSecond: 6_500_000 } : { videoBitsPerSecond: 6_500_000 }
@@ -2030,6 +2155,27 @@ export class GlobeReelEngine {
         } catch {
           // Ignore errors when stopping an already-faulted recorder
         }
+      }
+      if (onVisChange && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisChange);
+        onVisChange = null;
+      }
+      if (audioEl) {
+        try {
+          audioEl.pause();
+          audioEl.src = '';
+        } catch {
+          // ignore
+        }
+        audioEl = null;
+      }
+      if (audioCtx) {
+        try {
+          await audioCtx.close();
+        } catch {
+          // ignore
+        }
+        audioCtx = null;
       }
       if (stream) {
         stream.getTracks().forEach((tr) => tr.stop());

@@ -1,6 +1,7 @@
 {
   "name": "travel-timeline-3d",
-  "version": "0.0.0",
+  "version": "2.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {

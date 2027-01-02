@@ -80,8 +80,53 @@ export const TRIP_PALETTE_NAMES = {
   '#FB7185': 'Warm Rose',
 };
 
+export const ASPECT_RATIOS = [
+  { id: '9:16', label: '9:16 Vertical (Reels/Shorts)', w: 1080, h: 1920 },
+  { id: '4:5',  label: '4:5 Portrait (Feed)',          w: 1080, h: 1350 },
+  { id: '1:1',  label: '1:1 Square',                   w: 1080, h: 1080 },
+  { id: '16:9', label: '16:9 Landscape (YouTube)',     w: 1920, h: 1080 },
+];
+
+export const ASPECT_RATIO_MAP = Object.fromEntries(ASPECT_RATIOS.map((a) => [a.id, a]));
+
+export const DISTANCE_UNITS = [
+  { id: 'km', label: 'Kilometers (km)' },
+  { id: 'mi', label: 'Miles (mi)' },
+];
+
+export const KM_TO_MI = 0.621371;
+
+export function convertDistance(km, unit = 'km') {
+  const n = Number(km) || 0;
+  return unit === 'mi' ? n * KM_TO_MI : n;
+}
+
+export function formatDistance(km, unit = 'km', { decimals = 0 } = {}) {
+  const val = convertDistance(km, unit);
+  const rounded = decimals > 0 ? val.toFixed(decimals) : Math.round(val).toLocaleString();
+  return `${rounded} ${unit === 'mi' ? 'mi' : 'km'}`;
+}
+
+export const GLOBE_THEMES = [
+  { id: 'midnight', label: 'Midnight Marble' },
+  { id: 'vintage',  label: 'Vintage Atlas' },
+  { id: 'minimal',  label: 'Dark Minimal' },
+];
+
+export const LIGHTING_MOODS = [
+  { id: 'auto',   label: 'Auto (Day/Night/Golden)' },
+  { id: 'day',    label: 'Bright Day' },
+  { id: 'golden', label: 'Golden Hour' },
+  { id: 'night',  label: 'Night Lights' },
+];
+
 export const MONUMENT_OPTIONS = [
   { id: '', label: 'None' },
+  { id: 'eiffel_tower', label: 'Iron Spire' },
+  { id: 'colosseum', label: 'Amphitheatre' },
+  { id: 'torii_gate', label: 'Torii Gate' },
+  { id: 'clock_tower', label: 'Clock Tower' },
+  { id: 'obelisk', label: 'Obelisk' },
   { id: 'shaniwar_wada', label: 'Historic Fort' },
   { id: 'india_gate', label: 'Memorial Arch' },
   { id: 'charminar', label: 'Minaret Monument' },
@@ -106,6 +151,11 @@ export const MONUMENT_OPTIONS = [
 ];
 
 export const MONUMENT_NAMES = {
+  eiffel_tower: 'Iron Spire',
+  colosseum: 'Amphitheatre',
+  torii_gate: 'Torii Gate',
+  clock_tower: 'Clock Tower',
+  obelisk: 'Obelisk',
   shaniwar_wada: 'Historic Fort',
   india_gate: 'Memorial Arch',
   charminar: 'Minaret Monument',
@@ -143,6 +193,7 @@ export const LIMITS = {
   DEFAULT_DURATION_SEC: 24,
   MAX_IMPORT_BYTES: 1_500_000,
   MAX_HASH_CHARS: 24_000,
+  MAX_DECOMPRESSED_BYTES: 120_000,
 };
 
 export const STORAGE_KEY = 'travel_timeline_3d_plan_v1';

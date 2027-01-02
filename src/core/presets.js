@@ -30,12 +30,12 @@ export const PRESETS = [
           monthIdx: 3, // APR
           color: '#FFB830',
           stops: [
-            { id: 'lon', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: '', mode: 'car' },
-            { id: 'par', label: 'Paris', lat: 48.8566, lon: 2.3522, country: 'FR', monument: '', mode: 'train' },
+            { id: 'lon', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: 'clock_tower', mode: 'car' },
+            { id: 'par', label: 'Paris', lat: 48.8566, lon: 2.3522, country: 'FR', monument: 'eiffel_tower', mode: 'train' },
             { id: 'gva', label: 'Geneva', lat: 46.2044, lon: 6.1432, country: 'CH', monument: 'pine_pagoda', mode: 'train' },
             { id: 'mil', label: 'Milan', lat: 45.4642, lon: 9.19, country: 'IT', monument: '', mode: 'car' },
-            { id: 'rom', label: 'Rome', lat: 41.9028, lon: 12.4964, country: 'IT', monument: '', mode: 'bus' },
-            { id: 'lon2', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: '', mode: 'flight' },
+            { id: 'rom', label: 'Rome', lat: 41.9028, lon: 12.4964, country: 'IT', monument: 'colosseum', mode: 'bus' },
+            { id: 'lon2', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: 'clock_tower', mode: 'flight' },
           ],
         },
         {
@@ -44,12 +44,12 @@ export const PRESETS = [
           monthIdx: 9, // OCT
           color: '#FF45A8',
           stops: [
-            { id: 'lon3', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: '', mode: 'car' },
+            { id: 'lon3', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: 'clock_tower', mode: 'car' },
             { id: 'tyo', label: 'Tokyo', lat: 35.6762, lon: 139.6503, country: 'JP', monument: '', mode: 'flight' },
             { id: 'hak', label: 'Hakone', lat: 35.2324, lon: 139.1069, country: 'JP', monument: 'cable_car', mode: 'car' },
-            { id: 'kyo', label: 'Kyoto', lat: 35.0116, lon: 135.7681, country: 'JP', monument: '', mode: 'train' },
+            { id: 'kyo', label: 'Kyoto', lat: 35.0116, lon: 135.7681, country: 'JP', monument: 'torii_gate', mode: 'train' },
             { id: 'osa', label: 'Osaka', lat: 34.6937, lon: 135.5023, country: 'JP', monument: '', mode: 'bus' },
-            { id: 'lon4', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: '', mode: 'flight' },
+            { id: 'lon4', label: 'London', lat: 51.5072, lon: -0.1276, country: 'GB', monument: 'clock_tower', mode: 'flight' },
           ],
         },
         {
@@ -158,7 +158,7 @@ export const PRESETS = [
           monthIdx: 2, // MAR
           color: '#FFB830',
           stops: [
-            { id: 's1', label: 'New York', lat: 40.7128, lon: -74.006, country: 'US', monument: '', mode: 'car' },
+            { id: 's1', label: 'New York', lat: 40.7128, lon: -74.006, country: 'US', monument: 'obelisk', mode: 'car' },
             { id: 's2', label: 'Boston', lat: 42.3601, lon: -71.0589, country: 'US', monument: '', mode: 'train' },
           ],
         },

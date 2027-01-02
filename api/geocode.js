@@ -9,11 +9,12 @@ import {
   getClientIp,
   isAllowedRequest,
   readJsonWithLimit,
+  resolveUpstreamOrigin,
   setNoStore,
   toFiniteNumber,
 } from './_lib/guard.js';
 
-const UPSTREAM_HOST = 'https://nominatim.openstreetmap.org/search';
+const UPSTREAM_HOST = `${resolveUpstreamOrigin(process.env.NOMINATIM_ORIGIN, 'https://nominatim.openstreetmap.org')}/search`;
 const MAX_QUERY_LEN = 100;
 const MAX_UPSTREAM_BYTES = 262_144;
 const checkRateLimit = createRateLimiter({ maxReq: 30, windowMs: 60_000, maxBuckets: 5000 });

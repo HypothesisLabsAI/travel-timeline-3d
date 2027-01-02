@@ -1,39 +1,23 @@
 # Travel Timeline 3D
 
-A privacy-first web studio that turns trips into a cinematic **9:16 3D globe travel reel** — complete with real road routes, smooth great-circle flight arcs, 3D vehicles (`car`, `bus`, `train`, `flight`), miniature landmarks, a glowing `JAN–DEC` progress strip, and direct in-browser video export.
+A privacy-first web studio that turns trips into a cinematic **3D globe travel reel** (`9:16`, `4:5`, `1:1`, or `16:9`) — complete with real road routes, smooth great-circle flight arcs, 3D vehicles (`car`, `bus`, `train`, `flight`), miniature landmarks, a glowing `JAN–DEC` progress strip, optional local audio mixing, and direct in-browser video export.
 
 Zero backend database. Zero sign-in. Deploy straight to **Vercel** without environment variables.
 
 ## Features
 
-- **3D Globe Engine (`Three.js`):** Earth day/night imagery (`earth_blue.jpg`, `earth_night.jpg`), elevation displacement (`earth_topo.png`), glowing atmosphere, altitude-faded rotating clouds, country borders (`borders_slim.json`), and dual-layer shader route ribbons with halo glow.
-- **3D Travel Modes:** Custom 3D `car`, `bus`, `train`, and `flight` models with contact shadows/glows and trip-colored accents.
-- **Real Map Routes:** Ground legs fetch real driving paths via the hardened `/api/route` OSRM proxy (with smooth curved fallback when offline, over water, or `> 4,800 km`). Flights follow parabolic great-circle arcs. Shared `#plan=` links do not auto-fetch `/api/route` until you click **Fetch Real Roads**.
-- **Vertical Reel HUD (`1080×1920`):**
-  - Centered month/year headline with trip eyebrow
-  - Active pill showing the **route breadcrumb** (`From → To • MODE • leg/total`, toggleable) or destination + mode + landmark when disabled, with a **separate subtitle line** for the landmark name and/or flight altitude (`ALT 24,000 FT` / `ALT 35,000 FT`, plus `NIGHT FLIGHT` on dark segments)
-  - Live approximate kilometre odometer
-  - **2-letter ISO country-code city badges** (e.g., `GB`, `FR`, `JP`) with arrival distance callouts
-  - Full-width `JAN–DEC` color strip highlighting active and completed trips
-- **Customizable Line Styles & Thickness:**
-  - Global `lineStyleMode`: `by_mode` (default: Car = Solid, Bus = Dashed, Train = Rail-Tick, Flight = Marching Dots), `by_trip`, `solid`, `dashed`, `dotted`, `rail`
-  - Per-trip override: Global Style, `solid`, `dashed`, `dotted`, or `rail`
-  - Route line thickness slider: `0.50×–2.20×`
-- **V7 Cinematic FX Toggles** (all enabled by default in **Style & Timing**):
-  - **Comet Tail & Faded Past Trips** (`cometTail`)
-  - **Fan Out Repeated Corridors** (`fanOutCorridors`)
-  - **Arrival Shockwaves & Landmark Bounce** (`arrivalShockwaves`)
-  - **From → To Pill & Leg Counter** (`showRouteBreadcrumb`)
-  - **Outro Line-Style Legend** (`showModeLegend`, hidden automatically when global style is `solid`)
-  - **Outro Sequential Replay Wave** (`outroReplayWave`)
-  - **Golden-Hour & Night Atmosphere** (`ambientMood` — toggles warm golden-hour tint on coastal/tropical ground stops; long flights `> 3,200 km` still blend into night imagery)
-- **Real-Time In-Browser Video Export:** Records the `1080×1920` composite canvas at `30 fps` (`6.5 Mbps` target bitrate) via `captureStream(30)` and `MediaRecorder`, preferring `MP4` (`video/mp4;codecs=avc1.42E01E`, `video/mp4`) when supported and falling back to `WebM` (`vp9`, `vp8`, or default `video/webm`). Includes cancellation and a `10s` finalization timeout.
-- **Built-In Presets (3):**
-  - **Europe & Japan (Demo)**
-  - **India Highlights (Demo)**
-  - **Start Fresh (2 Stops)**
-- **Reusable & Shareable:** Interactive trip/stop/mode/month/color/landmark editor (20 landmark styles plus marker dot), city autocomplete via `/api/geocode`, `#plan=` URL hash sharing, strict JSON import/export (`1.5 MB` max), and `localStorage` autosave.
-- **Security Hardened:** Strict CSP/HSTS/anti-framing headers (`vercel.json`), SSRF-safe allowlisted `/api/*` proxies with fixed-window rate limits, streaming byte caps, and XSS-safe DOM/canvas rendering. See [SECURITY.md](./SECURITY.md).
+- **Multi-Aspect Export & Preview:** Switch seamlessly between `9:16` Vertical (`1080×1920`), `4:5` Portrait (`1080×1350`), `1:1` Square (`1080×1080`), and `16:9` Landscape (`1920×1080`), with preview-only **Reels/TikTok/Shorts safe-zone guides**.
+- **3D Globe Engine (`Three.js`):** Earth day/night imagery (`earth_blue.jpg`, `earth_night.jpg`), elevation displacement (`earth_topo.png`), glowing atmosphere, altitude-faded rotating clouds, single-draw-call country borders (`borders_slim.json`), **3 globe themes** (`midnight`, `vintage`, `minimal`), and **manual lighting moods** (`auto`, `day`, `golden`, `night`).
+- **3D Travel Modes & Global Landmarks:** Custom 3D `car`, `bus`, `train`, and `flight` models plus 26 procedural miniature landmarks — including 5 global landmarks (`eiffel_tower`, `colosseum`, `torii_gate`, `clock_tower`, `obelisk`).
+- **Real Map Routes & Fast Editing:** Ground legs fetch real driving paths via the hardened `/api/route` OSRM proxy (with smooth curved fallback when offline, over water, or `> 4,800 km`). Flights follow parabolic great-circle arcs. Edit faster with **inline stop rename**, **drag-and-drop stop reordering**, one-click **`+ Return Home`**, and **bulk import** (CSV/text, GPX, KML with XML entity protection).
+- **Dynamic HUD & Distance Units:** Toggle between **kilometers (`km`)** and **miles (`mi`)**, customize eyebrow/title/year, add an optional **outro watermark** (`@yourhandle`), and preview segmented multi-trip `JAN–DEC` progress pills when multiple trips share a month.
+- **Customizable Line Styles & Cinematic FX:**
+  - Global `lineStyleMode`: `by_mode`, `by_trip`, `solid`, `dashed`, `dotted`, `rail` (plus per-trip overrides and `0.50×–2.20×` thickness)
+  - Toggles: `cometTail`, `fanOutCorridors`, `arrivalShockwaves`, `showRouteBreadcrumb`, `showModeLegend`, `outroReplayWave`, `ambientMood`
+- **Local-Only Video Export & Audio Bed:** Records the composite canvas at `30 fps` (`6.5 Mbps`) via `captureStream(30)` and `MediaRecorder`, with a **codec pre-flight badge**, optional **local-only audio bed mixing** (never uploaded), tab-hidden warning during recording, cancellation, `10s` finalization timeout, and **Cover PNG** export at the active resolution.
+- **Compressed Share Links & Read-Only Viewer:** Share editable `#plan=z.*` or read-only **`#view=z.*`** links compressed with native `deflate-raw` in the URL fragment only (never sent in HTTP requests, never auto-fetching `/api/route`).
+- **Built-In Presets (3):** **Europe & Japan (Demo)**, **India Highlights (Demo)**, and **Start Fresh (2 Stops)**.
+- **Security Hardened:** Strict CSP/HSTS/anti-framing headers (`vercel.json`), SSRF-safe allowlisted `/api/*` proxies with fixed-window rate limits, bounded decompression/stream caps, and XSS-safe DOM/canvas rendering. See [SECURITY.md](./SECURITY.md).
 
 ## Local Development & Scripts
 
@@ -49,18 +33,24 @@ Vite serves the app at `http://localhost:5173` and mounts the local `/api/geocod
 | Script | Command | Purpose |
 | --- | --- | --- |
 | `npm run dev` | `vite` | Start dev server (`:5173`) with local `/api/geocode` and `/api/route` proxies. |
-| `npm run check` | `node -e ...` | Runs `node --check` syntax verification across `api/`, `src/`, `tests/` (if present), and `vite.config.js`. |
-| `npm test` | `node --test tests/*.test.js` | Runs unit tests (`tests/api-guard.test.js`, `tests/geo.test.js`, `tests/schema.test.js`). |
+| `npm run check` | `node -e ...` | Runs `node --check` syntax verification across `api/`, `src/`, `tests/`, and `vite.config.js`. |
+| `npm test` | `node --test tests/*.test.js` | Runs Node unit tests (API guard, geo, schema, store, presets, bulk import, hash codec, v2.1 constants). |
 | `npm run build` | `vite build` | Produces the production bundle in `dist/` (`es2022`, `sourcemap: false`). |
-| `npm run preview` | `vite preview` | Serves `dist/` locally **including the `/api/geocode` and `/api/route` proxy middlewares** and dev security headers. |
+| `npm run preview` | `vite preview` | Serves `dist/` locally including `/api/*` proxy middlewares and security headers. |
 | `npm run audit:prod` | `npm audit --omit=dev --audit-level=high` | Checks production dependencies for high/critical advisories. |
+| E2E smoke suite | `python3 tests/e2e/smoke.py` | Runs Playwright Chromium E2E checks against `dist/` with strict `vercel.json` CSP headers (also runs in CI). |
 
-## Deploy to Vercel
+## Deploy to Vercel & Optional Self-Hosting Env Vars
 
 1. Push this repository to GitHub.
 2. Import the repository at [vercel.com/new](https://vercel.com/new).
 3. Vercel detects **Vite** (`npm run build` → `dist`), deploys `api/*.js` (`maxDuration: 10`, `memory: 256`), and applies `vercel.json` security and caching headers.
-4. Click **Deploy** — no environment variables required.
+4. Click **Deploy** — no environment variables are required.
+
+Optional self-hosting overrides (validated as **HTTPS-only, credential-free origins** in `api/_lib/guard.js`):
+
+- `NOMINATIM_ORIGIN` — defaults to `https://nominatim.openstreetmap.org`
+- `OSRM_ORIGIN` — defaults to `https://router.project-osrm.org`
 
 ## Open Data, Assets & Attribution
 
@@ -74,4 +64,4 @@ Please retain required attributions when hosting or sharing publicly, and respec
 
 ## License
 
-No `LICENSE` file is currently included in this repository (adding one is tracked separately).
+Licensed under the [MIT License](./LICENSE).

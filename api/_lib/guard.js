@@ -4,6 +4,19 @@ export function setNoStore(res) {
   res.setHeader('Cache-Control', 'no-store');
 }
 
+export function resolveUpstreamOrigin(rawEnv, fallbackOrigin) {
+  if (typeof rawEnv !== 'string' || !rawEnv.trim()) return fallbackOrigin;
+  try {
+    const parsed = new URL(rawEnv.trim());
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return fallbackOrigin;
+    }
+    return parsed.origin;
+  } catch {
+    return fallbackOrigin;
+  }
+}
+
 export function toFiniteNumber(val) {
   if (val === null || val === undefined || typeof val === 'boolean') return NaN;
   if (typeof val === 'string') {

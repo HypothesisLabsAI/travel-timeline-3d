@@ -2,7 +2,17 @@
 
 All notable changes to **Travel Timeline 3D** are documented here.
 
-## v2.0 — Architecture, Performance & Multi-Trip Polish
+## v2.1 — Multi-Aspect, Global Landmarks, Bulk Import, Viewer Mode & Audio
+
+- **Quick wins & social preview:** Added MIT `LICENSE`, dedicated `1200×630` `public/og-preview.png`, synced in-app Privacy modal copy with `SECURITY.md`, added preview-only Reels/TikTok/Shorts safe-zone guides, and added HTTPS-only `NOMINATIM_ORIGIN` / `OSRM_ORIGIN` self-hosting overrides (`resolveUpstreamOrigin()`).
+- **Multi-aspect & customization:** Added `9:16`, `4:5`, `1:1`, and `16:9` preview/export ratios (with aspect-scaled HUD and Cover PNG), `km` / `mi` unit toggle, globe theme presets (`midnight`, `vintage`, `minimal`), manual lighting mood override (`auto`, `day`, `golden`, `night`), and optional outro watermark (`@yourhandle`).
+- **5 global 3D landmarks:** Added procedural `eiffel_tower`, `colosseum`, `torii_gate`, `clock_tower`, and `obelisk` monuments in `src/engine/models.js` and wired them into the global demo presets.
+- **Faster trip editing:** Added inline stop rename, drag-and-drop stop reordering (with affected neighbor route invalidation), one-click **`+ Return Home`**, and bounded CSV/text/GPX/KML **Bulk Import** (`src/core/bulkImport.js`, rejecting `<!DOCTYPE`/`<!ENTITY` XML declarations).
+- **Compressed share & viewer mode:** Added `src/core/hashCodec.js` supporting `#plan=z.*` and read-only **`#view=z.*`** links via native `deflate-raw` with bounded `MAX_DECOMPRESSED_BYTES` (`120,000` B) bomb protection, plus a dedicated viewer banner (`Open in Editor`).
+- **Local audio & export ergonomics:** Added optional local-only audio bed mixing into `MediaRecorder`, export codec pre-flight badge, and tab-hidden warning during recording.
+- **Modularity, tests & E2E CI:** Extracted pure `src/ui/colorContrast.js`, added unit tests (`tests/bulk-import.test.js`, `tests/hash-codec.test.js`, `tests/constants-v21.test.js`), and added a Playwright E2E smoke CI job (`tests/e2e/smoke.py`).
+
+## v2.0 (`e208350`) — Architecture, Performance & Multi-Trip Polish
 
 - **Zero-`three` `src/core/` layer:** Extracted pure [`haversineKm`](src/core/geoMath.js) into `src/core/geoMath.js` and moved Three.js sphere helpers into `src/engine/sphereMath.js`.
 - **Single variable Inter web font:** Replaced 6 static `.woff2` files (~145 KB, 6 requests) with 1 variable `inter-latin-wght-normal.woff2` (`48 KB`, `font-weight: 100 900`).

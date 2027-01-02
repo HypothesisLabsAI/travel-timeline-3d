@@ -573,6 +573,50 @@ export function buildMonument(type) {
     const tw = cyl(0.078, 0.128, 0.64, new THREE.MeshStandardMaterial({ color: '#38bdf8', metalness: 0.65, roughness: 0.2 }), 0, 0.38, 0, 12);
     tw.scale.set(1.2, 1, 0.8);
     cyl(0.078, 0.078, 0.022, white, 0.13, 0.56, 0, 12);
+  } else if (type === 'eiffel_tower') {
+    const iron = new THREE.MeshStandardMaterial({ color: '#cbd5e1', metalness: 0.72, roughness: 0.34 });
+    cyl(0.06, 0.22, 0.24, iron, 0, 0.2, 0, 4);
+    cyl(0.032, 0.09, 0.28, iron, 0, 0.44, 0, 4);
+    box(0.24, 0.032, 0.24, gold, 0, 0.31, 0);
+    box(0.14, 0.026, 0.14, gold, 0, 0.46, 0);
+    cyl(0.01, 0.024, 0.28, iron, 0, 0.71, 0, 6);
+  } else if (type === 'colosseum') {
+    const stone = new THREE.MeshStandardMaterial({ color: '#e7d5be', roughness: 0.75 });
+    const inner = new THREE.MeshStandardMaterial({ color: '#9c8365', roughness: 0.85 });
+    const wall = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.29, 0.24, 24, 1, true), stone);
+    wall.position.y = 0.2;
+    g.add(wall);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.025, 8, 28), stone);
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = 0.32;
+    g.add(rim);
+    cyl(0.22, 0.22, 0.1, inner, 0, 0.13, 0, 20);
+  } else if (type === 'torii_gate') {
+    const verm = new THREE.MeshStandardMaterial({ color: '#ef4444', roughness: 0.45 });
+    const dark = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.6 });
+    cyl(0.028, 0.034, 0.44, verm, -0.17, 0.3, 0, 8);
+    cyl(0.028, 0.034, 0.44, verm, 0.17, 0.3, 0, 8);
+    box(0.46, 0.04, 0.055, verm, 0, 0.42, 0);
+    box(0.56, 0.045, 0.075, verm, 0, 0.52, 0);
+    box(0.6, 0.026, 0.09, dark, 0, 0.552, 0);
+  } else if (type === 'clock_tower') {
+    const warmStone = new THREE.MeshStandardMaterial({ color: '#d6c7a9', roughness: 0.68 });
+    const roof = new THREE.MeshStandardMaterial({ color: '#334155', metalness: 0.4, roughness: 0.5 });
+    box(0.18, 0.52, 0.18, warmStone, 0, 0.34, 0);
+    box(0.21, 0.14, 0.21, gold, 0, 0.55, 0);
+    const spire = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.24, 4), roof);
+    spire.position.y = 0.74;
+    spire.rotation.y = Math.PI / 4;
+    g.add(spire);
+    cyl(0.008, 0.015, 0.1, gold, 0, 0.89, 0, 6);
+  } else if (type === 'obelisk') {
+    const marble = new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.35, metalness: 0.12 });
+    box(0.18, 0.06, 0.18, marble, 0, 0.11, 0);
+    cyl(0.042, 0.078, 0.56, marble, 0, 0.42, 0, 4);
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.058, 0.12, 4), gold);
+    tip.position.y = 0.76;
+    tip.rotation.y = Math.PI / 4;
+    g.add(tip);
   }
   return g;
 }

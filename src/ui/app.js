@@ -6,19 +6,27 @@ import {
   MONUMENT_OPTIONS,
   LINE_STYLE_MODES,
   LINE_STYLE_OVERRIDES,
+  ASPECT_RATIOS,
+  ASPECT_RATIO_MAP,
+  DISTANCE_UNITS,
+  GLOBE_THEMES,
+  LIGHTING_MOODS,
   LIMITS,
+  formatDistance,
 } from '../core/constants.js';
 import {
   validatePlan,
   computePlanStats,
-  encodePlanToHash,
   decodePlanFromHash,
   stripRoutesForStorage,
 } from '../core/schema.js';
+import { encodeShareHash, decodeShareHash } from '../core/hashCodec.js';
+import { detectAndParseBulkInput } from '../core/bulkImport.js';
 import { createStore, MAX_DRAFTS } from '../core/store.js';
 import { haversineKm, searchPlaces, fetchRoadRoute } from '../core/geo.js';
 import { PRESETS, clonePreset } from '../core/presets.js';
-import { GlobeReelEngine } from '../engine/globeEngine.js';
+import { GlobeReelEngine, getExportFormatInfo } from '../engine/globeEngine.js';
+import { ensureReadableOnDark } from './colorContrast.js';
 
 // Safe DOM builder — never interpolates user strings into innerHTML
 function el(tag, attrs = {}, children = []) {
@@ -58,51 +66,6 @@ function genUid(prefix) {
   return `${prefix}_${rand}`;
 }
 
-function parseHexRgb(hex) {
-  if (!HEX_COLOR_RE.test(hex)) return null;
-  return [
-    parseInt(hex.slice(1, 3), 16),
-    parseInt(hex.slice(3, 5), 16),
-    parseInt(hex.slice(5, 7), 16),
-  ];
-}
-
-function relLuminance([r, g, b]) {
-  const toLin = (c) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
-}
-
-function contrastRatio(lum1, lum2) {
-  const [hi, lo] = lum1 >= lum2 ? [lum1, lum2] : [lum2, lum1];
-  return (hi + 0.05) / (lo + 0.05);
-}
-
-// Effective background luminance of .trip-month-tag (#0f172a with rgba(255,255,255,0.06) overlay)
-const MONTH_TAG_BG_LUM = relLuminance([29, 36, 54]);
-
-function ensureReadableOnDark(hex) {
-  const rgb = parseHexRgb(hex);
-  if (!rgb) return '#F8FAFC';
-  const target = [248, 250, 252]; // #f8fafc
-  let cur = rgb;
-  for (let i = 0; i <= 20; i++) {
-    if (contrastRatio(relLuminance(cur), MONTH_TAG_BG_LUM) >= 4.5) {
-      const toHex = (n) => Math.round(n).toString(16).padStart(2, '0');
-      return `#${toHex(cur[0])}${toHex(cur[1])}${toHex(cur[2])}`.toUpperCase();
-    }
-    const t = (i + 1) / 20;
-    cur = [
-      rgb[0] + (target[0] - rgb[0]) * t,
-      rgb[1] + (target[1] - rgb[1]) * t,
-      rgb[2] + (target[2] - rgb[2]) * t,
-    ];
-  }
-  return '#F8FAFC';
-}
-
 function canonicalPlanSignature(p) {
   return JSON.stringify({
     eyebrow: p.eyebrow,
@@ -121,6 +84,11 @@ function canonicalPlanSignature(p) {
     showModeLegend: p.showModeLegend !== false,
     outroReplayWave: p.outroReplayWave !== false,
     ambientMood: p.ambientMood !== false,
+    aspectRatio: p.aspectRatio || '9:16',
+    distanceUnit: p.distanceUnit || 'km',
+    globeTheme: p.globeTheme || 'midnight',
+    lightingMood: p.lightingMood || 'auto',
+    outroWatermark: p.outroWatermark || '',
     trips: (p.trips || []).map((t) => ({
       name: t.name,
       monthIdx: t.monthIdx,
@@ -178,9 +146,17 @@ function isTextInputTarget(target) {
   return false;
 }
 
-export function mountStudio(root) {
-  // Initial state: URL hash (isolated preview) -> multi-draft store (migrates legacy key) -> demo preset
-  const hashPlan = decodePlanFromHash(window.location.hash);
+export async function mountStudio(root) {
+  // Initial state: URL hash (isolated preview or read-only viewer) -> multi-draft store -> demo preset
+  const rawHash = window.location.hash || '';
+  const isHashCandidate = rawHash.startsWith('#plan=') || rawHash.startsWith('#view=');
+  const decodedHash = isHashCandidate
+    ? (rawHash.slice(6).startsWith('z.')
+      ? await decodeShareHash(rawHash)
+      : { plan: decodePlanFromHash(rawHash.startsWith('#view=') ? `#plan=${rawHash.slice(6)}` : rawHash), viewOnly: rawHash.startsWith('#view=') })
+    : { plan: null, viewOnly: false };
+  const hashPlan = decodedHash.plan;
+  let viewerMode = Boolean(hashPlan && decodedHash.viewOnly);
   let loadedFromHash = Boolean(hashPlan);
   const initialPlan = hashPlan || validatePlan(clonePreset('europe-japan'));
   const store = createStore({
@@ -209,6 +185,10 @@ export function mountStudio(root) {
   let toastPaused = false;
   let activeToastUndo = null;
   let showSecurityModal = false;
+  let showBulkModal = false;
+  let bulkDraftText = '';
+  let bulkDraftFile = '';
+  let bulkImporting = false;
   let lastFocusedBeforeModal = null;
   let engineReady = false;
   let isInitializingEngine = false;
@@ -218,6 +198,9 @@ export function mountStudio(root) {
   let burstTimer = null;
   let fetchRoutesBtn = null;
   let lastSurfacedStorageError = null;
+  let audioState = { url: null, name: '' };
+  let dragStopState = null; // { tripId, fromIdx }
+  let visibilityWarnedDuringExport = false;
 
   // Refs updated without rebuilding the entire WebGL canvas
   const hudCanvas = el('canvas', { id: 'globe-stage', 'aria-label': '3D Globe Travel Reel Preview' });
@@ -302,14 +285,14 @@ export function mountStudio(root) {
     className: 'btn btn-ghost topbar-more-item',
     role: 'menuitem',
     text: 'Cover PNG',
-    title: 'Download current frame as 1080×1920 PNG',
+    title: 'Download current frame as high-res PNG',
     disabled: true,
     onClick: async () => {
       closeMoreMenu();
       if (!engineReady || engine.exporting || contextLost) return;
       try {
         const snap = { title: plan.title, year: plan.year };
-        const { blob } = await engine.captureCoverPng();
+        const { blob, width, height } = await engine.captureCoverPng();
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         const slug = snap.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'travel-reel';
@@ -319,7 +302,7 @@ export function mountStudio(root) {
         a.click();
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 5_000);
-        showToast(`Saved cover PNG (${(blob.size / 1024).toFixed(0)} KB)`);
+        showToast(`Saved ${width}×${height} PNG (${(blob.size / 1024).toFixed(0)} KB)`);
       } catch (err) {
         showToast(err?.message || 'Could not capture cover PNG.', true);
       }
@@ -626,7 +609,19 @@ export function mountStudio(root) {
     text: 'Share Link',
     onClick: () => {
       closeMoreMenu(false);
-      void handleShareLink();
+      void handleShareLink({ viewOnly: false });
+    },
+  });
+  const viewLinkBtn = el('button', {
+    type: 'button',
+    id: 'btn-view-link',
+    className: 'btn btn-ghost',
+    role: 'menuitem',
+    text: 'View Link',
+    title: 'Copy read-only viewer link (#view=…)',
+    onClick: () => {
+      closeMoreMenu(false);
+      void handleShareLink({ viewOnly: true });
     },
   });
   const exportJsonBtn = el('button', {
@@ -680,8 +675,45 @@ export function mountStudio(root) {
     'aria-label': 'More actions',
     'data-open': 'false',
     hidden: true,
-  }, [coverPngBtn, shareLinkBtn, exportJsonBtn, importJsonBtn, securityBtn]);
+  }, [coverPngBtn, shareLinkBtn, viewLinkBtn, exportJsonBtn, importJsonBtn, securityBtn]);
   const moreMenuWrap = el('div', { className: 'topbar-more-wrap' }, [moreMenuBtn, moreMenuEl]);
+
+  const viewerOpenEditorBtn = el('button', {
+    type: 'button',
+    id: 'btn-viewer-open-editor',
+    className: 'btn btn-primary',
+    text: 'Open in Editor',
+    onClick: () => {
+      viewerMode = false;
+      syncViewerMode();
+      syncPreviewBanner();
+      if (typeof engine?.resize === 'function') engine.resize();
+    },
+  });
+  const viewerBanner = el('div', {
+    className: 'viewer-banner',
+    role: 'region',
+    'aria-label': 'Read-only shared viewer',
+    hidden: !viewerMode,
+  }, [
+    el('span', { text: 'Read-only view — your saved drafts are untouched.' }),
+    viewerOpenEditorBtn,
+  ]);
+
+  const safeZoneOverlay = el('div', {
+    className: 'safe-zone-overlay',
+    'aria-hidden': 'true',
+    hidden: !plan.showSafeZones,
+  }, [
+    el('div', { className: 'safe-zone-box' }, [
+      el('span', { className: 'safe-zone-label', text: 'Safe Zone (Preview)' }),
+    ]),
+  ]);
+
+  const canvasFrame = el('div', {
+    className: 'canvas-frame',
+    'data-aspect': plan.aspectRatio || '9:16',
+  }, [hudCanvas, safeZoneOverlay, loadingOverlay, exportOverlay]);
 
   // Topbar
   const topbar = el('header', { className: 'topbar' }, [
@@ -689,7 +721,7 @@ export function mountStudio(root) {
       el('div', { className: 'brand-mark', text: '3D', 'aria-hidden': 'true' }),
       el('div', {}, [
         el('h1', { className: 'brand-title', text: 'Travel Timeline 3D' }),
-        el('div', { className: 'brand-sub', text: 'Privacy-first 9:16 Globe Reel Studio' }),
+        el('div', { className: 'brand-sub', text: 'Privacy-first 3D Globe Reel Studio' }),
       ]),
     ]),
     el('div', { className: 'topbar-actions' }, [
@@ -707,7 +739,7 @@ export function mountStudio(root) {
   ]);
 
   const stagePane = el('section', { className: 'stage-pane', id: 'stage-pane', 'aria-label': 'Live reel preview' }, [
-    el('div', { className: 'canvas-frame' }, [hudCanvas, loadingOverlay, exportOverlay]),
+    canvasFrame,
     el('div', { className: 'transport-bar' }, [playBtn, restartBtn, scrubber, timeLabel]),
   ]);
 
@@ -716,16 +748,17 @@ export function mountStudio(root) {
     stagePane,
   ]);
 
-  root.appendChild(
-    el('div', { className: 'studio-shell' }, [
-      topbar,
-      previewBanner,
-      mobileViewSwitch,
-      workspace,
-      toastEl,
-      modalHost,
-    ])
-  );
+  const studioShell = el('div', { className: viewerMode ? 'studio-shell viewer-mode' : 'studio-shell' }, [
+    topbar,
+    viewerBanner,
+    previewBanner,
+    mobileViewSwitch,
+    workspace,
+    toastEl,
+    modalHost,
+  ]);
+
+  root.appendChild(studioShell);
 
   // Engine initialization
   const engine = new GlobeReelEngine(hudCanvas, {
@@ -755,8 +788,9 @@ export function mountStudio(root) {
       presetSelect.disabled = exporting;
       importJsonBtn.disabled = exporting;
       shareLinkBtn.disabled = exporting;
+      viewLinkBtn.disabled = exporting;
       exportJsonBtn.disabled = exporting;
-      sidebar.inert = Boolean(exporting) || showSecurityModal;
+      sidebar.inert = Boolean(exporting) || showSecurityModal || showBulkModal;
       exportOverlay.style.display = exporting ? 'flex' : 'none';
       syncDraftBar();
       syncPreviewBanner();
@@ -785,7 +819,7 @@ export function mountStudio(root) {
 
   // Global keyboard shortcuts
   function onGlobalKeydown(ev) {
-    if (showSecurityModal) {
+    if (showSecurityModal || showBulkModal) {
       return;
     }
 
@@ -877,16 +911,30 @@ export function mountStudio(root) {
   exportBtn.addEventListener('click', async () => {
     if (!engineReady || engine.exporting || contextLost) return;
     const exportSnap = { title: plan.title, year: plan.year };
-    exportLabel.textContent = `Recording ${plan.durationSec}s vertical video…`;
+    const ratioLabel = plan.aspectRatio || '9:16';
+    visibilityWarnedDuringExport = false;
+    exportLabel.textContent = `Recording ${plan.durationSec}s (${ratioLabel}) video…`;
     exportBarFill.style.width = '0%';
     exportBarTrack.setAttribute('aria-valuenow', '0');
     try {
-      const result = await engine.exportVideo((pct, t, dur) => {
-        const pctInt = Math.max(0, Math.min(100, Math.round(pct * 100)));
-        exportBarFill.style.width = `${pctInt}%`;
-        exportBarTrack.setAttribute('aria-valuenow', String(pctInt));
-        exportLabel.textContent = `Recording ${fmtTime(t)} / ${fmtTime(dur)} (${pctInt}%)`;
-      });
+      const result = await engine.exportVideo(
+        (pct, t, dur) => {
+          const pctInt = Math.max(0, Math.min(100, Math.round(pct * 100)));
+          exportBarFill.style.width = `${pctInt}%`;
+          exportBarTrack.setAttribute('aria-valuenow', String(pctInt));
+          exportLabel.textContent = visibilityWarnedDuringExport
+            ? `Keep tab visible for smooth frames — ${fmtTime(t)} / ${fmtTime(dur)} (${pctInt}%)`
+            : `Recording ${fmtTime(t)} / ${fmtTime(dur)} (${pctInt}%)`;
+        },
+        {
+          audioUrl: audioState.url,
+          onVisibilityWarning: () => {
+            if (visibilityWarnedDuringExport) return;
+            visibilityWarnedDuringExport = true;
+            showToast('Keep this tab visible while recording so frames stay smooth.', true);
+          },
+        }
+      );
       if (!result) {
         showToast(
           contextLost
@@ -1093,13 +1141,25 @@ export function mountStudio(root) {
     redoBtn.disabled = locked || !st.canRedo;
   }
 
+  function syncViewerMode() {
+    studioShell.classList.toggle('viewer-mode', viewerMode);
+    viewerBanner.hidden = !viewerMode;
+  }
+
+  function syncFrameProps() {
+    const ar = plan.aspectRatio || '9:16';
+    canvasFrame.dataset.aspect = ar;
+    safeZoneOverlay.hidden = !plan.showSafeZones;
+  }
+
   function syncPreviewBanner() {
     const st = store.getState();
     loadedFromHash = st.isSharedPreview;
-    previewBanner.style.display = st.isSharedPreview ? '' : 'none';
+    previewBanner.style.display = st.isSharedPreview && !viewerMode ? '' : 'none';
     const locked = Boolean(engine?.exporting);
     previewSaveBtn.disabled = locked;
     previewExitBtn.disabled = locked;
+    syncViewerMode();
   }
 
   function syncDraftBar() {
@@ -1299,6 +1359,7 @@ export function mountStudio(root) {
       showStorageError(res.error || 'Could not save preview as draft.');
       return;
     }
+    viewerMode = false;
     clearHashFragment();
     cancelRouteFetches();
     cancelAllSearches();
@@ -1314,6 +1375,7 @@ export function mountStudio(root) {
       showStorageError(res.error || 'Could not exit shared preview.');
       return;
     }
+    viewerMode = false;
     clearHashFragment();
     cancelRouteFetches();
     cancelAllSearches();
@@ -1383,6 +1445,7 @@ export function mountStudio(root) {
   }
 
   function syncEnginePlan(resetTime = false) {
+    syncFrameProps();
     if (!engineReady || engine.exporting) {
       pendingPlanSync = { resetTime: Boolean(pendingPlanSync?.resetTime || resetTime) };
       return;
@@ -1394,6 +1457,7 @@ export function mountStudio(root) {
     if (!pendingPlanSync || !engineReady || engine.exporting) return;
     const { resetTime } = pendingPlanSync;
     pendingPlanSync = null;
+    syncFrameProps();
     engine.setPlan(plan, { resetTime });
   }
 
@@ -1403,7 +1467,9 @@ export function mountStudio(root) {
     if (!res.ok && res.error && res.error !== lastSurfacedStorageError) {
       showStorageError(res.error);
     }
-    plan = store.getState().plan;
+    if (rerender) {
+      plan = store.getState().plan;
+    }
     syncPresetSelect();
     syncDraftBar();
     syncUndoRedoButtons();
@@ -1439,7 +1505,7 @@ export function mountStudio(root) {
     const tags = sidebarScroll.querySelectorAll('.dist-tag[data-stop-dist-id]');
     for (const tag of tags) {
       if (tag.getAttribute('data-stop-dist-id') === stopId) {
-        tag.textContent = `${Math.round(distKm).toLocaleString('en-US')} km`;
+        tag.textContent = formatDistance(distKm, plan.distanceUnit);
       }
     }
   }
@@ -1584,21 +1650,26 @@ export function mountStudio(root) {
     }
   }
 
-  async function handleShareLink() {
+  async function handleShareLink({ viewOnly = false } = {}) {
     if (engine.exporting) return;
     try {
-      const hash = encodePlanToHash(plan);
+      const hash = await encodeShareHash(plan, { viewOnly, compress: true });
       const url = `${window.location.origin}${window.location.pathname}${hash}`;
-      window.history.replaceState(null, '', hash);
+      if (!viewOnly) {
+        window.history.replaceState(null, '', hash);
+      }
+      const label = viewOnly ? 'Read-only view link' : 'Shareable link';
       if (navigator.clipboard?.writeText) {
         try {
           await navigator.clipboard.writeText(url);
-          showToast('Shareable link copied (stored in URL hash only)');
+          showToast(`${label} copied (${hash.includes('z.') ? 'compressed ' : ''}URL hash only)`);
         } catch {
-          showToast('Share link added to address bar');
+          if (viewOnly) window.history.replaceState(null, '', hash);
+          showToast(`${label} ready in address bar`);
         }
       } else {
-        showToast('Share link added to address bar');
+        if (viewOnly) window.history.replaceState(null, '', hash);
+        showToast(`${label} ready in address bar`);
       }
     } catch (err) {
       showToast(err?.message || 'Could not create share link', true);
@@ -1680,6 +1751,14 @@ export function mountStudio(root) {
           title: atMaxTrips ? `Maximum ${LIMITS.MAX_TRIPS} trips reached` : 'Add a new trip',
           onClick: addTrip,
         }),
+        el('button', {
+          type: 'button',
+          id: 'btn-bulk-import',
+          className: 'btn btn-ghost',
+          text: 'Bulk Import',
+          title: 'Paste CSV/text or import GPX/KML',
+          onClick: openBulkModal,
+        }),
         fetchRoutesBtn,
       ])
     );
@@ -1726,13 +1805,13 @@ export function mountStudio(root) {
             el('span', {
               className: 'trip-month-tag',
               text: MONTHS_SHORT[trip.monthIdx],
-              style: { color: ensureReadableOnDark(trip.color) },
+              style: { color: ensureReadableOnDark(trip.color, '#1d2436', 4.5) },
             }),
             headerTitleNode,
           ]),
           el('div', {
             className: 'trip-sub-text',
-            text: `${trip.stops.length} stop${trip.stops.length === 1 ? '' : 's'} · ${Math.round(tripKm).toLocaleString('en-US')} km`,
+            text: `${trip.stops.length} stop${trip.stops.length === 1 ? '' : 's'} · ${formatDistance(tripKm, plan.distanceUnit)}`,
           }),
         ]),
         el('span', { className: 'trip-chevron', text: isOpen ? '▾' : '▸', 'aria-hidden': 'true' }),
@@ -1853,23 +1932,66 @@ export function mountStudio(root) {
         });
         const tripActions = el('div', { className: 'trip-actions-row' }, [
           swatches,
-          el('button', {
-            type: 'button',
-            className: 'btn btn-danger-ghost',
-            text: 'Delete Trip',
-            disabled: plan.trips.length <= 1,
-            'aria-label': `Delete trip ${trip.name}`,
-            onClick: () => {
-              const removedName = trip.name;
-              cancelTripSearch(searchState.get(trip.id));
-              searchState.delete(trip.id);
-              cancelRouteFetches();
-              plan.trips.splice(ti, 1);
-              expandedTripId = plan.trips[0]?.id || null;
-              commitPlan({ rerender: true });
-              showToast(`Deleted "${removedName}"`, { undoLabel: 'Undo', onUndo: performUndo });
-            },
-          }),
+          el('div', { className: 'trip-actions-btns' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-subtle btn-return-home',
+              text: '+ Return Home',
+              disabled: trip.stops.length < 1 || trip.stops.length >= LIMITS.MAX_STOPS_PER_TRIP,
+              title: 'Append the starting stop to close the loop',
+              'aria-label': `Append return stop to ${trip.stops[0]?.label || 'start'} for ${trip.name}`,
+              onClick: () => {
+                const liveTrip = plan.trips.find((t) => t.id === trip.id);
+                if (!liveTrip || liveTrip.stops.length < 1) return;
+                if (liveTrip.stops.length >= LIMITS.MAX_STOPS_PER_TRIP) {
+                  showToast(`Max ${LIMITS.MAX_STOPS_PER_TRIP} stops per trip.`, true);
+                  return;
+                }
+                const totalLegs = plan.trips.reduce((sum, tr) => sum + Math.max(0, tr.stops.length - 1), 0);
+                if (totalLegs >= LIMITS.MAX_TOTAL_LEGS) {
+                  showToast(`Max ${LIMITS.MAX_TOTAL_LEGS} total legs across all trips.`, true);
+                  return;
+                }
+                const home = liveTrip.stops[0];
+                const last = liveTrip.stops[liveTrip.stops.length - 1];
+                const d = haversineKm(last.lat, last.lon, home.lat, home.lon);
+                const retMode = d > 650 ? 'flight' : d > 180 ? 'train' : 'car';
+                liveTrip.stops.push({
+                  id: genUid('s'),
+                  label: home.label,
+                  lat: home.lat,
+                  lon: home.lon,
+                  country: home.country,
+                  monument: home.monument || '',
+                  mode: retMode,
+                  routePts: null,
+                  distanceKm: null,
+                });
+                commitPlan({ rerender: true });
+                showToast(`Added return leg to ${home.label}`);
+                if (retMode !== 'flight' && plan.useRoadRoutes) {
+                  void enrichRoadRoutes({ quiet: true });
+                }
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-danger-ghost',
+              text: 'Delete Trip',
+              disabled: plan.trips.length <= 1,
+              'aria-label': `Delete trip ${trip.name}`,
+              onClick: () => {
+                const removedName = trip.name;
+                cancelTripSearch(searchState.get(trip.id));
+                searchState.delete(trip.id);
+                cancelRouteFetches();
+                plan.trips.splice(ti, 1);
+                expandedTripId = plan.trips[0]?.id || null;
+                commitPlan({ rerender: true });
+                showToast(`Deleted "${removedName}"`, { undoLabel: 'Undo', onUndo: performUndo });
+              },
+            }),
+          ]),
         ]);
         body.appendChild(tripActions);
 
@@ -1914,7 +2036,7 @@ export function mountStudio(root) {
                 el('span', {
                   className: 'dist-tag',
                   'data-stop-dist-id': stop.id,
-                  text: `${Math.round(dist).toLocaleString('en-US')} km`,
+                  text: formatDistance(dist, plan.distanceUnit),
                 }),
               ])
             );
@@ -1932,79 +2054,150 @@ export function mountStudio(root) {
             monSel.appendChild(el('option', { value: opt.id, text: opt.label, selected: opt.id === (stop.monument || '') }));
           });
 
-          stopsEl.appendChild(
-            el('div', { className: 'stop-row' }, [
-              el('div', { className: 'stop-top' }, [
-                el('span', { className: 'stop-index', text: String(si + 1), 'aria-hidden': 'true' }),
-                el('span', { className: 'stop-label', text: stop.label }),
-                el('span', { className: 'stop-cc', text: stop.country || 'UN' }),
-                el('div', { className: 'stop-actions' }, [
-                  el('button', {
-                    type: 'button',
-                    className: 'btn-icon',
-                    title: `Move ${stop.label} up`,
-                    'aria-label': `Move ${stop.label} up`,
-                    disabled: si === 0,
-                    onClick: () => {
-                      cancelRouteFetches();
-                      [trip.stops[si - 1], trip.stops[si]] = [trip.stops[si], trip.stops[si - 1]];
-                      trip.stops[si].routePts = null;
-                      trip.stops[si].distanceKm = null;
-                      trip.stops[si - 1].routePts = null;
-                      trip.stops[si - 1].distanceKm = null;
-                      if (trip.stops[si + 1]) {
-                        trip.stops[si + 1].routePts = null;
-                        trip.stops[si + 1].distanceKm = null;
-                      }
-                      commitPlan({ rerender: true });
-                      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
-                    },
-                  }, [el('span', { text: '↑', 'aria-hidden': 'true' })]),
-                  el('button', {
-                    type: 'button',
-                    className: 'btn-icon',
-                    title: `Move ${stop.label} down`,
-                    'aria-label': `Move ${stop.label} down`,
-                    disabled: si === trip.stops.length - 1,
-                    onClick: () => {
-                      cancelRouteFetches();
-                      [trip.stops[si + 1], trip.stops[si]] = [trip.stops[si], trip.stops[si + 1]];
-                      trip.stops[si].routePts = null;
-                      trip.stops[si].distanceKm = null;
+          const stopLabelInput = el('input', {
+            type: 'text',
+            className: 'stop-label-input',
+            value: stop.label,
+            maxlength: String(LIMITS.MAX_LABEL_LEN),
+            'aria-label': `Rename stop ${stop.label}`,
+            onInput: (ev) => {
+              const raw = String(ev.target.value ?? '').replace(/[\u0000-\u001F\u007F]/g, '').slice(0, LIMITS.MAX_LABEL_LEN);
+              if (raw.trim()) {
+                stop.label = raw.trim();
+                commitLiveEdit(`stop-label:${stop.id}`, { resetTime: false, persist: false, syncEngine: true });
+              }
+            },
+            onChange: (ev) => {
+              const clean = cleanText(ev.target.value, LIMITS.MAX_LABEL_LEN) || stop.label;
+              stop.label = clean;
+              ev.target.value = clean;
+              resetEditBurst();
+              persistPlan({ recordHistory: false });
+              syncEnginePlan(false);
+            },
+          });
+
+          const stopCard = el('div', {
+            className: 'stop-row stop-card',
+            draggable: trip.stops.length > 1 ? 'true' : 'false',
+            'data-stop-idx': String(si),
+            onDragstart: (ev) => {
+              if (ev.target && ev.target.closest('input, select, button')) {
+                ev.preventDefault();
+                return;
+              }
+              dragStopState = { tripId: trip.id, fromIdx: si };
+              stopCard.classList.add('dragging');
+              if (ev.dataTransfer) {
+                ev.dataTransfer.effectAllowed = 'move';
+                ev.dataTransfer.setData('text/plain', String(si));
+              }
+            },
+            onDragend: () => {
+              dragStopState = null;
+              stopCard.classList.remove('dragging');
+              stopsEl.querySelectorAll('.drag-over').forEach((n) => n.classList.remove('drag-over'));
+            },
+            onDragover: (ev) => {
+              if (!dragStopState || dragStopState.tripId !== trip.id || dragStopState.fromIdx === si) return;
+              ev.preventDefault();
+              stopCard.classList.add('drag-over');
+            },
+            onDragleave: () => {
+              stopCard.classList.remove('drag-over');
+            },
+            onDrop: (ev) => {
+              if (!dragStopState || dragStopState.tripId !== trip.id) return;
+              ev.preventDefault();
+              stopCard.classList.remove('drag-over');
+              const fromIdx = dragStopState.fromIdx;
+              dragStopState = null;
+              if (fromIdx === si || fromIdx < 0 || fromIdx >= trip.stops.length) return;
+              cancelRouteFetches();
+              const [moved] = trip.stops.splice(fromIdx, 1);
+              trip.stops.splice(si, 0, moved);
+              // Invalidate cached road geometries on affected neighbors
+              const minIdx = Math.max(0, Math.min(fromIdx, si));
+              const maxIdx = Math.min(trip.stops.length - 1, Math.max(fromIdx, si) + 1);
+              for (let k = minIdx; k <= maxIdx; k++) {
+                trip.stops[k].routePts = null;
+                trip.stops[k].distanceKm = null;
+              }
+              commitPlan({ rerender: true });
+              if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
+            },
+          }, [
+            el('div', { className: 'stop-top' }, [
+              el('span', { className: 'stop-index', text: String(si + 1), 'aria-hidden': 'true' }),
+              stopLabelInput,
+              el('span', { className: 'stop-cc', text: stop.country || 'UN' }),
+              el('div', { className: 'stop-actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'btn-icon',
+                  title: `Move ${stop.label} up`,
+                  'aria-label': `Move ${stop.label} up`,
+                  disabled: si === 0,
+                  onClick: () => {
+                    cancelRouteFetches();
+                    [trip.stops[si - 1], trip.stops[si]] = [trip.stops[si], trip.stops[si - 1]];
+                    trip.stops[si].routePts = null;
+                    trip.stops[si].distanceKm = null;
+                    trip.stops[si - 1].routePts = null;
+                    trip.stops[si - 1].distanceKm = null;
+                    if (trip.stops[si + 1]) {
                       trip.stops[si + 1].routePts = null;
                       trip.stops[si + 1].distanceKm = null;
-                      if (trip.stops[si + 2]) {
-                        trip.stops[si + 2].routePts = null;
-                        trip.stops[si + 2].distanceKm = null;
-                      }
-                      commitPlan({ rerender: true });
-                      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
-                    },
-                  }, [el('span', { text: '↓', 'aria-hidden': 'true' })]),
-                  el('button', {
-                    type: 'button',
-                    className: 'btn-danger-ghost',
-                    title: `Remove ${stop.label}`,
-                    'aria-label': `Remove ${stop.label}`,
-                    disabled: trip.stops.length <= 1,
-                    onClick: () => {
-                      const removedLabel = stop.label;
-                      cancelRouteFetches();
-                      trip.stops.splice(si, 1);
-                      if (trip.stops[si]) {
-                        trip.stops[si].routePts = null;
-                        trip.stops[si].distanceKm = null;
-                      }
-                      commitPlan({ rerender: true });
-                      showToast(`Removed "${removedLabel}"`, { undoLabel: 'Undo', onUndo: performUndo });
-                      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
-                    },
-                  }, [el('span', { text: '×', 'aria-hidden': 'true' })]),
-                ]),
+                    }
+                    commitPlan({ rerender: true });
+                    if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
+                  },
+                }, [el('span', { text: '↑', 'aria-hidden': 'true' })]),
+                el('button', {
+                  type: 'button',
+                  className: 'btn-icon',
+                  title: `Move ${stop.label} down`,
+                  'aria-label': `Move ${stop.label} down`,
+                  disabled: si === trip.stops.length - 1,
+                  onClick: () => {
+                    cancelRouteFetches();
+                    [trip.stops[si + 1], trip.stops[si]] = [trip.stops[si], trip.stops[si + 1]];
+                    trip.stops[si].routePts = null;
+                    trip.stops[si].distanceKm = null;
+                    trip.stops[si + 1].routePts = null;
+                    trip.stops[si + 1].distanceKm = null;
+                    if (trip.stops[si + 2]) {
+                      trip.stops[si + 2].routePts = null;
+                      trip.stops[si + 2].distanceKm = null;
+                    }
+                    commitPlan({ rerender: true });
+                    if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
+                  },
+                }, [el('span', { text: '↓', 'aria-hidden': 'true' })]),
+                el('button', {
+                  type: 'button',
+                  className: 'btn-danger-ghost',
+                  title: `Remove ${stop.label}`,
+                  'aria-label': `Remove ${stop.label}`,
+                  disabled: trip.stops.length <= 1,
+                  onClick: () => {
+                    const removedLabel = stop.label;
+                    cancelRouteFetches();
+                    trip.stops.splice(si, 1);
+                    if (trip.stops[si]) {
+                      trip.stops[si].routePts = null;
+                      trip.stops[si].distanceKm = null;
+                    }
+                    commitPlan({ rerender: true });
+                    showToast(`Removed "${removedLabel}"`, { undoLabel: 'Undo', onUndo: performUndo });
+                    if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
+                  },
+                }, [el('span', { text: '×', 'aria-hidden': 'true' })]),
               ]),
-              el('div', { className: 'stop-sub' }, [monSel]),
-            ])
-          );
+            ]),
+            el('div', { className: 'stop-sub' }, [monSel]),
+          ]);
+          stopsEl.appendChild(stopCard);
         });
         body.appendChild(stopsEl);
 
@@ -2212,7 +2405,7 @@ export function mountStudio(root) {
     summarySec.appendChild(
       el('div', { className: 'stats-grid' }, [
         el('div', { className: 'stat-cell' }, [
-          el('div', { className: 'stat-val', text: `${stats.totalKm.toLocaleString('en-US')} km` }),
+          el('div', { className: 'stat-val', text: formatDistance(stats.totalKm, plan.distanceUnit) }),
           el('div', { className: 'stat-lbl', text: 'Total Distance' }),
         ]),
         el('div', { className: 'stat-cell' }, [
@@ -2438,7 +2631,101 @@ export function mountStudio(root) {
     });
     addField(routesSec, 'slider-line-thickness', 'Route Line Thickness', thickSlider, thickVal);
 
-    // 4. Visual Effects
+    // 4. Format & Theme
+    const formatSec = makeSection('format', 'Format & Theme');
+
+    const arSel = el('select', {
+      id: 'select-aspect-ratio',
+      className: 'select',
+      'aria-label': 'Export aspect ratio',
+      onChange: (ev) => {
+        plan.aspectRatio = ev.target.value;
+        syncFrameProps();
+        commitPlan({ rerender: false });
+        if (typeof engine?.resize === 'function') engine.resize();
+      },
+    });
+    ASPECT_RATIOS.forEach((opt) => {
+      arSel.appendChild(el('option', { value: opt.id, text: opt.label, selected: opt.id === (plan.aspectRatio || '9:16') }));
+    });
+    addField(formatSec, 'select-aspect-ratio', 'Aspect Ratio', arSel);
+
+    const unitSel = el('select', {
+      id: 'select-distance-unit',
+      className: 'select',
+      'aria-label': 'Distance units',
+      onChange: (ev) => {
+        plan.distanceUnit = ev.target.value;
+        commitPlan({ rerender: true });
+      },
+    });
+    DISTANCE_UNITS.forEach((opt) => {
+      unitSel.appendChild(el('option', { value: opt.id, text: opt.label, selected: opt.id === (plan.distanceUnit || 'km') }));
+    });
+    addField(formatSec, 'select-distance-unit', 'Distance Units', unitSel);
+
+    const themeSel = el('select', {
+      id: 'select-globe-theme',
+      className: 'select',
+      'aria-label': 'Globe theme preset',
+      onChange: (ev) => {
+        plan.globeTheme = ev.target.value;
+        commitPlan({ rerender: false });
+      },
+    });
+    GLOBE_THEMES.forEach((opt) => {
+      themeSel.appendChild(el('option', { value: opt.id, text: opt.label, selected: opt.id === (plan.globeTheme || 'midnight') }));
+    });
+    addField(formatSec, 'select-globe-theme', 'Globe Theme', themeSel);
+
+    const moodSel = el('select', {
+      id: 'select-lighting-mood',
+      className: 'select',
+      'aria-label': 'Lighting mood',
+      onChange: (ev) => {
+        plan.lightingMood = ev.target.value;
+        commitPlan({ rerender: false });
+      },
+    });
+    LIGHTING_MOODS.forEach((opt) => {
+      moodSel.appendChild(el('option', { value: opt.id, text: opt.label, selected: opt.id === (plan.lightingMood || 'auto') }));
+    });
+    addField(formatSec, 'select-lighting-mood', 'Lighting Mood', moodSel);
+
+    addField(
+      formatSec,
+      'field-watermark',
+      'Outro Watermark (optional)',
+      el('input', {
+        type: 'text',
+        id: 'field-watermark',
+        className: 'input',
+        placeholder: '@yourhandle',
+        value: plan.outroWatermark || '',
+        maxlength: '32',
+        onInput: (ev) => {
+          const raw = String(ev.target.value ?? '').replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 32);
+          plan.outroWatermark = raw.trim();
+          commitLiveEdit('outroWatermark', { resetTime: false, persist: false, syncEngine: true });
+        },
+        onChange: (ev) => {
+          const clean = cleanText(ev.target.value, 32);
+          plan.outroWatermark = clean;
+          ev.target.value = clean;
+          resetEditBurst();
+          persistPlan({ recordHistory: false });
+          syncEnginePlan(false);
+        },
+      })
+    );
+
+    addToggle(formatSec, 'toggle-safe-zones', 'Safe-Zone Guides (Preview Only)', 'showSafeZones', (ev) => {
+      plan.showSafeZones = ev.target.checked;
+      syncFrameProps();
+      commitPlan({ rerender: false });
+    });
+
+    // 5. Visual Effects
     const fxSec = makeSection('effects', 'Visual Effects');
     addToggle(fxSec, 'toggle-comet-tail', 'Comet Tail & Faded Past Trips', 'cometTail');
     addToggle(fxSec, 'toggle-fan-out', 'Fan Out Repeated Corridors', 'fanOutCorridors');
@@ -2448,10 +2735,78 @@ export function mountStudio(root) {
     addToggle(fxSec, 'toggle-replay-wave', 'Outro Sequential Replay Wave', 'outroReplayWave');
     addToggle(fxSec, 'toggle-ambient-mood', 'Golden-Hour & Night Atmosphere', 'ambientMood');
 
+    // 6. Export Format & Local Audio
+    const exportSec = makeSection('export', 'Export Format & Audio');
+    const codec = getExportFormatInfo();
+    const activeAr = ASPECT_RATIO_MAP[plan.aspectRatio || '9:16'] || ASPECT_RATIO_MAP['9:16'];
+    exportSec.appendChild(
+      el('div', {
+        id: 'codec-preflight-badge',
+        className: codec.isWebmOnly || !codec.supported ? 'codec-badge warn' : 'codec-badge',
+      }, [
+        el('strong', { text: `Browser export: ${codec.label} · ${activeAr.w}×${activeAr.h}` }),
+        el('span', {
+          text: !codec.supported
+            ? 'MediaRecorder is unavailable in this browser. Try Chrome, Edge, or Safari.'
+            : codec.isWebmOnly
+              ? 'Tip: Safari/Edge export H.264 MP4 directly; WebM plays in most editors and social uploaders.'
+              : 'Hardware-friendly MP4 recording ready locally on this device.',
+        }),
+      ])
+    );
+
+    const audioFileInput = el('input', {
+      type: 'file',
+      id: 'input-audio-bed',
+      className: 'hidden-input',
+      accept: 'audio/*',
+      onChange: () => {
+        const file = audioFileInput.files?.[0];
+        audioFileInput.value = '';
+        if (!file) return;
+        if (file.size > 25_000_000) {
+          showToast('Audio file too large (max 25 MB).', true);
+          return;
+        }
+        if (audioState.url) URL.revokeObjectURL(audioState.url);
+        audioState = { url: URL.createObjectURL(file), name: cleanText(file.name, 60) || 'Audio track' };
+        showToast(`Audio bed attached locally: ${audioState.name}`);
+        renderSidebar();
+      },
+    });
+    const audioRow = el('div', { className: 'audio-row' }, [
+      el('button', {
+        type: 'button',
+        id: 'btn-attach-audio',
+        className: 'btn btn-subtle',
+        text: audioState.url ? 'Change Audio' : 'Attach Audio',
+        onClick: () => audioFileInput.click(),
+      }),
+      el('span', {
+        className: 'audio-name',
+        text: audioState.name || 'Silent export (never uploaded)',
+      }),
+      audioState.url
+        ? el('button', {
+            type: 'button',
+            id: 'btn-clear-audio',
+            className: 'btn btn-danger-ghost',
+            text: 'Clear',
+            onClick: () => {
+              if (audioState.url) URL.revokeObjectURL(audioState.url);
+              audioState = { url: null, name: '' };
+              renderSidebar();
+            },
+          })
+        : null,
+      audioFileInput,
+    ]);
+    exportSec.appendChild(audioRow);
+
     frag.appendChild(
       el('div', {
         className: 'privacy-note',
-        text: 'Privacy-first: Your trips are stored only in your browser localStorage or optional URL hash links. Exported videos render locally on your device — zero account or server storage required.',
+        text: 'Privacy-first: Your trips and optional audio stay strictly on your device in localStorage or optional URL fragment links (#plan=… / #view=…). Exported videos render locally with zero account or server storage.',
       })
     );
 
@@ -2464,6 +2819,7 @@ export function mountStudio(root) {
 
   function setBackgroundInert(isInert) {
     topbar.inert = isInert;
+    viewerBanner.inert = isInert;
     previewBanner.inert = isInert;
     mobileViewSwitch.inert = isInert;
     workspace.inert = isInert;
@@ -2473,7 +2829,8 @@ export function mountStudio(root) {
   function onModalKeydown(ev) {
     if (ev.key === 'Escape') {
       ev.preventDefault();
-      closeSecurityModal();
+      if (showBulkModal) closeBulkModal();
+      else closeSecurityModal();
       return;
     }
     if (ev.key !== 'Tab') return;
@@ -2502,7 +2859,7 @@ export function mountStudio(root) {
   }
 
   function openSecurityModal() {
-    if (showSecurityModal) return;
+    if (showSecurityModal || showBulkModal) return;
     lastFocusedBeforeModal = document.activeElement;
     showSecurityModal = true;
     setBackgroundInert(true);
@@ -2531,8 +2888,254 @@ export function mountStudio(root) {
     lastFocusedBeforeModal = null;
   }
 
+  function openBulkModal() {
+    if (showBulkModal || showSecurityModal) return;
+    lastFocusedBeforeModal = document.activeElement;
+    showBulkModal = true;
+    bulkImporting = false;
+    setBackgroundInert(true);
+    window.addEventListener('keydown', onModalKeydown);
+    renderModal();
+  }
+
+  function closeBulkModal() {
+    if (!showBulkModal || bulkImporting) return;
+    showBulkModal = false;
+    window.removeEventListener('keydown', onModalKeydown);
+    setBackgroundInert(false);
+    renderModal();
+    if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
+      lastFocusedBeforeModal.focus();
+    }
+    lastFocusedBeforeModal = null;
+  }
+
+  async function applyBulkImport(statusEl, applyBtn) {
+    if (bulkImporting) return;
+    let parsed;
+    try {
+      parsed = detectAndParseBulkInput(bulkDraftText, bulkDraftFile);
+    } catch (err) {
+      statusEl.className = 'status-banner error';
+      statusEl.textContent = err?.message || 'Could not parse itinerary input.';
+      statusEl.style.display = '';
+      return;
+    }
+
+    if (plan.trips.length >= LIMITS.MAX_TRIPS) {
+      statusEl.className = 'status-banner error';
+      statusEl.textContent = `Maximum ${LIMITS.MAX_TRIPS} trips reached. Delete a trip first.`;
+      statusEl.style.display = '';
+      return;
+    }
+
+    const totalLegsExisting = plan.trips.reduce((sum, tr) => sum + Math.max(0, tr.stops.length - 1), 0);
+    const maxNewStops = Math.min(LIMITS.MAX_STOPS_PER_TRIP, LIMITS.MAX_TOTAL_LEGS - totalLegsExisting + 1);
+    if (maxNewStops < 2) {
+      statusEl.className = 'status-banner error';
+      statusEl.textContent = `Maximum ${LIMITS.MAX_TOTAL_LEGS} total legs reached across trips.`;
+      statusEl.style.display = '';
+      return;
+    }
+
+    const rawStops = parsed.stops.slice(0, maxNewStops);
+    bulkImporting = true;
+    applyBtn.disabled = true;
+    const resolvedStops = [];
+    let stoppedMsg = '';
+
+    try {
+      for (let i = 0; i < rawStops.length; i++) {
+        const row = rawStops[i];
+        let lat = row.lat;
+        let lon = row.lon;
+        let country = 'UN';
+        if (lat === null || lon === null) {
+          statusEl.className = 'status-banner';
+          statusEl.textContent = `Geocoding ${i + 1}/${rawStops.length}: ${row.label}…`;
+          statusEl.style.display = '';
+          try {
+            const hits = await searchPlaces(row.label);
+            if (hits.length > 0) {
+              lat = hits[0].lat;
+              lon = hits[0].lon;
+              country = hits[0].country || 'UN';
+            }
+          } catch (err) {
+            const m = String(err?.message || '');
+            if (/rate limit/i.test(m) || /restricted/i.test(m)) {
+              stoppedMsg = m;
+              break;
+            }
+          }
+        }
+        if (lat === null || lon === null) continue;
+        const prev = resolvedStops[resolvedStops.length - 1];
+        const autoMode = !prev
+          ? 'car'
+          : row.mode || (haversineKm(prev.lat, prev.lon, lat, lon) > 650 ? 'flight' : 'car');
+        resolvedStops.push({
+          id: genUid('s'),
+          label: cleanText(row.label, LIMITS.MAX_LABEL_LEN, `Stop ${resolvedStops.length + 1}`),
+          lat,
+          lon,
+          country,
+          monument: '',
+          mode: autoMode,
+          routePts: null,
+          distanceKm: null,
+        });
+      }
+
+      if (resolvedStops.length < 2) {
+        statusEl.className = 'status-banner error';
+        statusEl.textContent = stoppedMsg || 'Need at least 2 resolvable stops with valid coordinates.';
+        statusEl.style.display = '';
+        return;
+      }
+
+      const monthIdx = rawStops.find((r) => typeof r.monthIdx === 'number')?.monthIdx ?? (plan.trips.length % 12);
+      const id = genUid('trip');
+      const tripColor = TRIP_PALETTE[plan.trips.length % TRIP_PALETTE.length];
+      plan.trips.push({
+        id,
+        name: parsed.format.toUpperCase() === 'TEXT' ? `IMPORTED ${plan.trips.length + 1}` : `${parsed.format.toUpperCase()} TRACK`,
+        monthIdx,
+        color: tripColor,
+        lineStyle: '',
+        stops: resolvedStops,
+      });
+      expandedTripId = id;
+      bulkImporting = false;
+      bulkDraftText = '';
+      bulkDraftFile = '';
+      closeBulkModal();
+      commitPlan({ rerender: true });
+      showToast(
+        stoppedMsg
+          ? `Imported ${resolvedStops.length} stops (paused: ${stoppedMsg})`
+          : `Imported ${resolvedStops.length} stops from ${parsed.format.toUpperCase()}`,
+        { undoLabel: 'Undo', onUndo: performUndo }
+      );
+      if (plan.useRoadRoutes) void enrichRoadRoutes({ quiet: true });
+    } finally {
+      bulkImporting = false;
+      applyBtn.disabled = false;
+    }
+  }
+
   function renderModal() {
     modalHost.replaceChildren();
+    if (showBulkModal) {
+      const statusEl = el('div', {
+        className: 'status-banner',
+        style: { display: 'none' },
+        role: 'status',
+        'aria-live': 'polite',
+      });
+      const previewEl = el('div', {
+        id: 'bulk-preview-count',
+        className: 'status-banner neutral',
+        text: 'Paste lines like: Paris, flight, Jul, 48.8566, 2.3522 — or load a CSV/GPX/KML file.',
+      });
+      const textarea = el('textarea', {
+        id: 'bulk-import-textarea',
+        className: 'bulk-textarea',
+        placeholder: 'London, car, Jun, 51.5072, -0.1276\nParis, train, Jun, 48.8566, 2.3522\nRome, flight, Jun, 41.9028, 12.4964',
+        value: bulkDraftText,
+        'aria-label': 'Bulk itinerary text',
+        onInput: (ev) => {
+          bulkDraftText = ev.target.value;
+          try {
+            const p = detectAndParseBulkInput(bulkDraftText, bulkDraftFile);
+            previewEl.className = 'status-banner ok';
+            previewEl.textContent = `Detected ${p.format.toUpperCase()} · ${p.stops.length} stop${p.stops.length === 1 ? '' : 's'}${p.needsGeocoding ? ' (missing coordinates will be geocoded)' : ' (ready offline)'}`;
+          } catch {
+            previewEl.className = 'status-banner neutral';
+            previewEl.textContent = 'Enter at least 2 valid rows or upload a CSV, TXT, GPX, or KML file.';
+          }
+        },
+      });
+      const bulkFileInp = el('input', {
+        type: 'file',
+        id: 'bulk-import-file',
+        className: 'hidden-input',
+        accept: '.csv,.txt,.gpx,.kml,text/csv,text/plain,application/gpx+xml,application/vnd.google-earth.kml+xml',
+        onChange: async () => {
+          const f = bulkFileInp.files?.[0];
+          bulkFileInp.value = '';
+          if (!f) return;
+          if (f.size > LIMITS.MAX_IMPORT_BYTES) {
+            statusEl.className = 'status-banner error';
+            statusEl.textContent = 'File exceeds 1.5 MB import limit.';
+            statusEl.style.display = '';
+            return;
+          }
+          bulkDraftFile = f.name;
+          bulkDraftText = await f.text();
+          textarea.value = bulkDraftText;
+          textarea.dispatchEvent(new Event('input'));
+        },
+      });
+      const applyBtn = el('button', {
+        type: 'button',
+        id: 'btn-bulk-apply',
+        className: 'btn btn-primary',
+        text: 'Import Trip',
+        onClick: () => void applyBulkImport(statusEl, applyBtn),
+      });
+      const cancelBtn = el('button', {
+        type: 'button',
+        id: 'btn-bulk-cancel',
+        className: 'btn btn-ghost',
+        text: 'Cancel',
+        onClick: closeBulkModal,
+      });
+      const closeBtn = el('button', {
+        type: 'button',
+        className: 'modal-close-btn',
+        'aria-label': 'Close bulk import dialog',
+        onClick: closeBulkModal,
+      }, [el('span', { text: '×', 'aria-hidden': 'true' })]);
+
+      modalHost.appendChild(
+        el('div', {
+          className: 'modal-backdrop',
+          onClick: (ev) => {
+            if (ev.target === ev.currentTarget) closeBulkModal();
+          },
+        }, [
+          el('div', {
+            className: 'modal-card',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-labelledby': 'bulk-modal-title',
+          }, [
+            el('div', { className: 'modal-header' }, [
+              el('h2', { id: 'bulk-modal-title', text: 'Bulk Import (CSV / Text / GPX / KML)' }),
+              closeBtn,
+            ]),
+            textarea,
+            previewEl,
+            statusEl,
+            el('div', { className: 'modal-footer' }, [
+              el('button', {
+                type: 'button',
+                className: 'btn btn-subtle',
+                text: 'Choose File',
+                onClick: () => bulkFileInp.click(),
+              }),
+              bulkFileInp,
+              cancelBtn,
+              applyBtn,
+            ]),
+          ]),
+        ])
+      );
+      textarea.focus();
+      return;
+    }
+
     if (!showSecurityModal) return;
     const gotItBtn = el('button', {
       type: 'button',
@@ -2573,10 +3176,10 @@ export function mountStudio(root) {
             text: 'Travel Timeline 3D is built so anyone can safely create and export travel reels without handing over personal location history.',
           }),
           el('ul', {}, [
-            el('li', { text: 'Local-only storage: Plans stay in your browser localStorage and exported videos are recorded locally via MediaRecorder.' }),
-            el('li', { text: 'Share links stay client-side: Plans are encoded in the URL fragment (#plan=...), which browsers never send in HTTP requests.' }),
-            el('li', { text: 'Hardened API proxies: Place search and road routing use strict host allowlists, coordinate validation, timeouts, caching, and rate limits.' }),
-            el('li', { text: 'Strict headers & XSS safety: Content-Security-Policy, HSTS, anti-framing headers, schema caps, and safe text-only rendering.' }),
+            el('li', { text: 'Local-only storage & audio: Plans stay in your browser localStorage. Attached audio and exported videos are mixed and recorded locally via MediaRecorder — never uploaded.' }),
+            el('li', { text: 'Share links stay client-side: Plans are encoded (optionally deflate-raw compressed with strict bomb guards) in the URL fragment (#plan=… or read-only #view=…), which browsers never send in HTTP requests. Shared links do not auto-fetch /api/route.' }),
+            el('li', { text: 'Hardened API proxies: /api/geocode (30 req/min) and /api/route (60 req/min) enforce HTTPS-only allowlisted origins, coordinate validation, timeouts, caching, and same-origin checks.' }),
+            el('li', { text: 'Strict headers & XSS safety: Strict Content-Security-Policy (no unsafe-inline), HSTS, anti-framing headers, safe XML parsing (DOCTYPE/ENTITY blocked), schema caps, and text-only DOM rendering.' }),
           ]),
           el('div', { className: 'modal-footer' }, [gotItBtn]),
         ]),
@@ -2616,7 +3219,7 @@ export function mountStudio(root) {
         if (!engine.exporting && !contextLost) {
           engine.seek(Math.min(plan.durationSec * 0.28, plan.durationSec - 3.5));
         }
-        // Auto-fetch real road paths softly on initial load for ground legs (never auto-fetch for shared #plan= hashes)
+        // Auto-fetch real road paths softly on initial load for ground legs (never auto-fetch for shared #plan=/#view= hashes)
         if (!loadedFromHash && !store.getState().isSharedPreview && plan.useRoadRoutes) {
           void enrichRoadRoutes({ quiet: true });
         }
@@ -2644,6 +3247,10 @@ export function mountStudio(root) {
     cancelRouteFetches();
     cancelAllSearches();
     if (!ev.persisted) {
+      if (audioState.url) {
+        URL.revokeObjectURL(audioState.url);
+        audioState = { url: null, name: '' };
+      }
       document.removeEventListener('click', onDocumentClick);
       window.removeEventListener('keydown', onGlobalKeydown);
       window.removeEventListener('keydown', onModalKeydown);
@@ -2655,6 +3262,7 @@ export function mountStudio(root) {
   syncTabs();
   syncDraftBar();
   syncPreviewBanner();
+  syncFrameProps();
   syncUndoRedoButtons();
   renderSidebar();
 

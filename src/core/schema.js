@@ -5,6 +5,10 @@ import {
   MONUMENT_OPTIONS,
   LINE_STYLE_MODES,
   LINE_STYLE_OVERRIDES,
+  ASPECT_RATIOS,
+  DISTANCE_UNITS,
+  GLOBE_THEMES,
+  LIGHTING_MOODS,
 } from './constants.js';
 import { haversineKm } from './geoMath.js';
 
@@ -13,6 +17,10 @@ const CC_RE = /^[A-Z]{2}$/;
 const ALLOWED_MONUMENTS = new Set(MONUMENT_OPTIONS.map((m) => m.id));
 const ALLOWED_LINE_MODES = new Set(LINE_STYLE_MODES.map((m) => m.id));
 const ALLOWED_LINE_OVERRIDES = new Set(LINE_STYLE_OVERRIDES.map((m) => m.id));
+const ALLOWED_ASPECT_RATIOS = new Set(ASPECT_RATIOS.map((a) => a.id));
+const ALLOWED_DISTANCE_UNITS = new Set(DISTANCE_UNITS.map((u) => u.id));
+const ALLOWED_GLOBE_THEMES = new Set(GLOBE_THEMES.map((t) => t.id));
+const ALLOWED_LIGHTING_MOODS = new Set(LIGHTING_MOODS.map((m) => m.id));
 
 export function cleanText(value, maxLen, fallback = '') {
   if (typeof value !== 'string') return fallback;
@@ -136,6 +144,24 @@ export function validatePlan(raw) {
   const showModeLegend = raw.showModeLegend !== false;
   const outroReplayWave = raw.outroReplayWave !== false;
   const ambientMood = raw.ambientMood !== false;
+  const aspectRatio =
+    typeof raw.aspectRatio === 'string' && ALLOWED_ASPECT_RATIOS.has(raw.aspectRatio)
+      ? raw.aspectRatio
+      : '9:16';
+  const distanceUnit =
+    typeof raw.distanceUnit === 'string' && ALLOWED_DISTANCE_UNITS.has(raw.distanceUnit)
+      ? raw.distanceUnit
+      : 'km';
+  const globeTheme =
+    typeof raw.globeTheme === 'string' && ALLOWED_GLOBE_THEMES.has(raw.globeTheme)
+      ? raw.globeTheme
+      : 'midnight';
+  const lightingMood =
+    typeof raw.lightingMood === 'string' && ALLOWED_LIGHTING_MOODS.has(raw.lightingMood)
+      ? raw.lightingMood
+      : 'auto';
+  const showSafeZones = raw.showSafeZones === true;
+  const outroWatermark = cleanText(raw.outroWatermark, 32, '');
 
   const rawTrips = Array.isArray(raw.trips) ? raw.trips.slice(0, LIMITS.MAX_TRIPS) : [];
   const seenTripIds = new Set();
@@ -203,6 +229,12 @@ export function validatePlan(raw) {
     showModeLegend,
     outroReplayWave,
     ambientMood,
+    aspectRatio,
+    distanceUnit,
+    globeTheme,
+    lightingMood,
+    showSafeZones,
+    outroWatermark,
     trips,
   };
 }
@@ -261,6 +293,11 @@ export function encodePlanToHash(plan) {
       plan.outroReplayWave ? 1 : 0,
       plan.ambientMood ? 1 : 0,
     ].join(''),
+    ar: plan.aspectRatio || '9:16',
+    du: plan.distanceUnit || 'km',
+    gt: plan.globeTheme || 'midnight',
+    md: plan.lightingMood || 'auto',
+    wm: plan.outroWatermark || '',
     trips: plan.trips.map((trip) => ({
       n: trip.name,
       mi: trip.monthIdx,
@@ -323,6 +360,11 @@ export function decodePlanFromHash(hashStr) {
       showModeLegend: fx[4] !== '0',
       outroReplayWave: fx[5] !== '0',
       ambientMood: fx[6] !== '0',
+      aspectRatio: parsed.ar,
+      distanceUnit: parsed.du,
+      globeTheme: parsed.gt,
+      lightingMood: parsed.md,
+      outroWatermark: parsed.wm,
       trips: parsed.trips.slice(0, LIMITS.MAX_TRIPS).map((tr) => ({
         name: tr?.n,
         monthIdx: tr?.mi,

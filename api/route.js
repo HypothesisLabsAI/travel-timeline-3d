@@ -10,11 +10,12 @@ import {
   haversineKm,
   isAllowedRequest,
   readJsonWithLimit,
+  resolveUpstreamOrigin,
   setNoStore,
   toFiniteNumber,
 } from './_lib/guard.js';
 
-const OSRM_BASE = 'https://router.project-osrm.org/route/v1/driving/';
+const OSRM_BASE = `${resolveUpstreamOrigin(process.env.OSRM_ORIGIN, 'https://router.project-osrm.org')}/route/v1/driving/`;
 const MAX_POINTS = 220;
 const MAX_STRAIGHT_KM = 4800;
 const MAX_ROUTE_DISTANCE_KM = 12000;
